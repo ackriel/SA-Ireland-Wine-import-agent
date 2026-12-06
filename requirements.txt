@@ -1,0 +1,5 @@
+google-genai>=1.0      # Google's SDK for the Gemini API (serves Gemma models)
+python-dotenv>=1.0     # loads the API key from a local .env file
+pillow>=10.0           # image handling for label photos
+streamlit>=1.40        # the user interface (used from Step 6 onwards)
+numpy>=1.26            # vector maths for RAG search (used from Step 3)

@@ -12,15 +12,16 @@ Run from the project folder:
 """
 import os
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
-# Gemma model served through the Gemini API (Google AI Studio).
-# gemma-4-26b-a4b-it is fast; swap to "gemma-4-31b-it" if you want the larger model.
-MODEL_ID = "gemma-4-26b-a4b-it"
+# Gemma models served through the Gemini API (Google AI Studio), in order of preference.
+# If one is busy (503 "high demand"), we wait briefly and then try the next one.
+MODEL_IDS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemma-3-27b-it"]
 
 
 def get_client() -> genai.Client:
@@ -32,30 +33,47 @@ def get_client() -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+def ask_gemma(client: genai.Client, contents) -> str:
+    """Send a request to Gemma, retrying and falling back to another model if busy."""
+    for model_id in MODEL_IDS:
+        for attempt in range(1, 3):  # up to 2 tries per model
+            try:
+                response = client.models.generate_content(model=model_id, contents=contents)
+                print(f"   (answered by {model_id})")
+                return response.text.strip()
+            except errors.ServerError as e:  # 5xx: Google's servers are busy
+                print(f"   {model_id} busy (attempt {attempt}): {e.code}. Waiting 5s...")
+                time.sleep(5)
+            except errors.ClientError as e:  # 4xx: e.g. model not available for this key
+                print(f"   {model_id} not usable: {e.code} {e.message}")
+                break
+    sys.exit("All Gemma models are busy right now. Please try again in a few minutes.")
+
+
 def test_text(client: genai.Client) -> None:
     """Ask Gemma a simple question to prove the connection works."""
-    response = client.models.generate_content(
-        model=MODEL_ID,
-        contents="In one sentence, what is minimum unit pricing for alcohol in Ireland?",
+    answer = ask_gemma(
+        client, "In one sentence, what is minimum unit pricing for alcohol in Ireland?"
     )
-    print("TEXT TEST OK ->", response.text.strip(), "\n")
+    print("TEXT TEST OK ->", answer, "\n")
 
 
 def test_image(client: genai.Client, image_path: str) -> None:
     """Send a label photo to Gemma and ask it to read the key fields."""
     path = Path(image_path)
-    mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+    mime_types = {".png": "image/png", ".heic": "image/heic", ".webp": "image/webp"}
+    mime = mime_types.get(path.suffix.lower(), "image/jpeg")  # default: .jpg/.jpeg
     image_part = types.Part.from_bytes(data=path.read_bytes(), mime_type=mime)
-    response = client.models.generate_content(
-        model=MODEL_ID,
-        contents=[
+    answer = ask_gemma(
+        client,
+        [
             image_part,
             "Read this wine label. List: producer, wine name, vintage, alcohol %, "
             "volume, country/region of origin, and any allergen statements. "
             "Write 'NOT VISIBLE' for anything you cannot read. Do not guess.",
         ],
     )
-    print("IMAGE TEST OK ->\n", response.text.strip())
+    print("IMAGE TEST OK ->\n", answer)
 
 
 if __name__ == "__main__":

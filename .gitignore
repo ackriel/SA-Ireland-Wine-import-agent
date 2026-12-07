@@ -7,3 +7,6 @@ __pycache__/
 venv/
 .vscode/
 .DS_Store
+
+# RAG embedding cache (rebuilt automatically)
+.rag_index.json

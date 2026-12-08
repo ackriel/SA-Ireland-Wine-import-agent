@@ -20,11 +20,27 @@ using RAG, and works out the Irish shelf price including excise, VAT and minimum
    python test_setup.py sample_labels/<your-photo>.jpg
    ```
 
+## Run the app
+
+```bash
+streamlit run wine_agent.py
+```
+Your browser opens the interface. Upload front/back label photos (or pick a test wine),
+enter prices, and click **Run agent**.
+
+Command-line tests:
+```bash
+python test_rag.py        # RAG search only
+python test_tools.py      # rule checks and pricing on the 6 test wines (no API key needed)
+python test_agent.py W2   # full agent on a test wine
+```
+
 ## Project layout
 
 | Path | What it is |
 |---|---|
-| `wine_agent.py` | The full agent + Streamlit interface (the submitted file) — coming in later steps |
-| `test_setup.py` | Step 1 connection test |
+| `wine_agent.py` | The full agent + Streamlit interface (the submitted file) |
+| `test_setup.py`, `test_rag.py`, `test_tools.py`, `test_agent.py` | Step-by-step tests |
+| `data/test_wines.csv` | Six fictional test wines covering edge cases |
 | `knowledge_base/` | Regulation summaries used for RAG |
 | `sample_labels/` | Photos of wine labels for testing |

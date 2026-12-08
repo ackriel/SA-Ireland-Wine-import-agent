@@ -16,6 +16,7 @@ How to run (from the project folder, with the virtual environment active):
     streamlit run wine_agent.py          <- the user interface (added in Step 6)
     python test_rag.py "your question"   <- test the RAG search on its own
     python test_tools.py                 <- test the tools on the 6 test wines
+    python test_agent.py W2              <- run the full agent on a test wine
 
 API KEY: this file never contains a real key. Put your key in a file called
 .env as:  GEMINI_API_KEY=YOUR_API_KEY_HERE   (see .env.example)
@@ -26,11 +27,12 @@ File layout (sections are added step by step):
   Section 3  Knowledge base: loading and chunking documents
   Section 4  RAG retrieval: semantic search (embeddings) + keyword fallback
   Section 5  Agent tools: label reading, compliance checks, tax and pricing
-  Section 6  Agent loop and safeguards      (Step 5 - coming next)
-  Section 7  Streamlit user interface       (Step 6)
+  Section 6  Agent loop and safeguards
+  Section 7  Streamlit user interface
 ===============================================================================
 """
 
+import csv
 import hashlib
 import json
 import math
@@ -62,6 +64,10 @@ INDEX_CACHE_FILE = PROJECT_DIR / ".rag_index.json"    # saved embeddings (git-ig
 # Gemma models served through the Gemini API, in order of preference.
 # If one is overloaded we automatically fall back to the next one.
 GEMMA_MODELS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemma-3-27b-it"]
+# The agent loop needs native tool calling, which the Gemma 4 models support.
+AGENT_MODELS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+MAX_AGENT_STEPS = 10          # hard limit on tool calls, so the agent can never loop forever
+BORDERLINE_SCORE = 0.72       # RAG results below this get a second "does this answer it?" check
 
 # Embedding model used to turn text into vectors for semantic search.
 # Gemma generates the answers; this smaller model only measures text similarity.
@@ -70,8 +76,7 @@ EMBEDDING_DIMENSIONS = 768
 
 TOP_K_RESULTS = 4             # how many knowledge-base passages to retrieve
 MIN_RELEVANCE_SCORE = 0.65    # tuned on test questions: relevant >= 0.67, off-topic (Japan) 0.64
-MAX_RETRIES_PER_MODEL = 2
-RETRY_WAIT_SECONDS = 5
+RETRY_WAITS_SECONDS = [5, 15, 30]   # wait longer after each "server busy" reply (backoff)
 
 
 # =============================================================================
@@ -89,15 +94,16 @@ def get_client() -> genai.Client | None:
     return genai.Client(api_key=api_key)
 
 
-def call_gemma(client: genai.Client, contents, config: types.GenerateContentConfig | None = None):
+def call_gemma(client: genai.Client, contents, config: types.GenerateContentConfig | None = None,
+               models: list[str] = GEMMA_MODELS):
     """
     Send a request to Gemma. Returns (response, model_id_that_answered).
     Tries each model in GEMMA_MODELS, retrying busy models before moving on.
     Raises RuntimeError if every model fails, so the caller can tell the user.
     """
     last_error = None
-    for model_id in GEMMA_MODELS:
-        for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
+    for model_id in models:
+        for wait in RETRY_WAITS_SECONDS:
             try:
                 response = client.models.generate_content(
                     model=model_id, contents=contents, config=config
@@ -105,7 +111,7 @@ def call_gemma(client: genai.Client, contents, config: types.GenerateContentConf
                 return response, model_id  # also report which model answered
             except errors.ServerError as e:      # 5xx: server busy -> wait and retry
                 last_error = e
-                time.sleep(RETRY_WAIT_SECONDS)
+                time.sleep(wait)
             except errors.ClientError as e:      # 4xx: model unavailable -> next model
                 last_error = e
                 break
@@ -377,17 +383,18 @@ STRICT RULES:
 """
 
 
-def read_wine_label(client: genai.Client, image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
+def read_wine_label(client: genai.Client, images: list[tuple[bytes, str]]) -> dict:
     """
-    TOOL: Extract label facts from one or more photos using Gemma's vision ability.
+    TOOL: Extract label facts from one or more photos (e.g. front and back label)
+    using Gemma's vision ability. `images` is a list of (image_bytes, mime_type).
     The JSON answer is validated against LabelData; invalid answers are retried
     once and then rejected, so malformed model output never reaches the checks.
     """
-    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+    image_parts = [types.Part.from_bytes(data=data, mime_type=mime) for data, mime in images]
     last_problem = ""
     for _ in range(2):
         prompt = LABEL_READING_PROMPT + (f"\nYour previous answer was invalid: {last_problem}" if last_problem else "")
-        response, model_used = call_gemma(client, [image_part, prompt])
+        response, model_used = call_gemma(client, [*image_parts, prompt])
         raw = response.text or ""
         match = re.search(r"\{.*\}", raw, flags=re.DOTALL)   # tolerate ```json fences
         try:
@@ -595,3 +602,793 @@ def check_label_compliance(label: dict, check_date: date | None = None) -> dict:
         "counts": dict(counts),
         "findings": findings,
     }
+
+
+# =============================================================================
+# SECTION 6: THE AGENT LOOP AND SAFEGUARDS
+# =============================================================================
+# How the agent works (a "ReAct"-style loop: reason -> act -> observe -> repeat):
+#   1. Gemma receives the task and a list of tools it may call.
+#   2. Gemma decides the next step and asks for a tool (e.g. "read_label").
+#   3. Our Python code runs that tool and sends the result back to Gemma.
+#   4. Repeat until Gemma writes the final report (or MAX_AGENT_STEPS is reached).
+#   5. Safeguards verify the report before it is shown (see verify_report).
+#
+# Design choice - "shared state": the label facts and price results are stored
+# in Python (self.state), not copied around by the model. Tools read from that
+# state, so Gemma never re-types numbers and cannot alter them by mistake.
+
+AGENT_SYSTEM_PROMPT = f"""You are a market-entry compliance assistant for South African wineries
+exporting wine to the Republic of Ireland. Today's date is {{today}}.
+
+YOUR JOB: decide whether the wine is ready for Irish retail, and explain what must change.
+
+HOW TO WORK:
+1. First, make a short plan of which checks you need.
+2. Use the tools. If a label photo was provided, call read_label first.
+3. If the label could not be read reliably, call ask_human and stop. Never guess label facts.
+4. Call check_label for the rule checks.
+5. For EVERY FAIL and ADVISORY finding, call search_regulations with a specific question
+   (e.g. "Must imported wine labels name the importer?") to retrieve the rule text.
+   Base your explanation on the retrieved text.
+6. If a cellar price was given, call calculate_price. If a target shelf price was given,
+   call calculate_max_cellar_price.
+
+STRICT RULES (to avoid mistakes):
+- NEVER calculate or invent numbers yourself. Only quote numbers returned by tools.
+- Every finding in your report must cite its source document in square brackets,
+  e.g. [05_eu_wine_label_mandatory_particulars].
+- If search_regulations returns no relevant rules, say the knowledge base does not cover
+  it. Do not answer from general knowledge.
+- Prices depend on assumptions (exchange rate, margins, freight). Say so.
+
+FINAL REPORT FORMAT (markdown):
+## Verdict
+READY / NOT READY / NEEDS HUMAN CHECK, in one sentence.
+## Label findings
+Bullet list of every FAIL, UNKNOWN and ADVISORY finding: what the rule says (from the
+retrieved text), the fix, and the citation. Cite one document per bracket.
+## Pricing in Ireland
+Shelf price, legal minimum price, excise band and key assumptions (only if calculated).
+## Recommended actions
+Numbered, most important first.
+"""
+
+# Tool descriptions that Gemma sees. Gemma chooses tools based on these descriptions.
+TOOL_DECLARATIONS = [
+    types.FunctionDeclaration(
+        name="read_label",
+        description="Read the uploaded wine label photo and extract the label facts "
+                    "(alcohol %, volume, allergens, importer, etc.). Takes no arguments.",
+        parameters_json_schema={"type": "object", "properties": {}},
+    ),
+    types.FunctionDeclaration(
+        name="check_label",
+        description="Run the EU and Irish label compliance checks on the label facts. "
+                    "Returns PASS/FAIL/ADVISORY/UNKNOWN findings with source documents.",
+        parameters_json_schema={"type": "object", "properties": {}},
+    ),
+    types.FunctionDeclaration(
+        name="search_regulations",
+        description="Search the regulation knowledge base (EU and Irish wine rules, Irish taxes, "
+                    "South African export rules). Returns relevant passages with sources.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "A specific question about a rule."}},
+            "required": ["query"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="calculate_price",
+        description="Calculate the expected Irish shelf price, excise duty and legal minimum price "
+                    "from the South African ex-cellar price. Uses the label's style, ABV and volume.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"ex_cellar_zar": {"type": "number", "description": "Price per bottle in rand."}},
+            "required": ["ex_cellar_zar"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="calculate_max_cellar_price",
+        description="Work backwards from a target Irish shelf price to the maximum cellar price "
+                    "in rand, and check the target against the legal minimum price.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"target_shelf_price_eur": {"type": "number"}},
+            "required": ["target_shelf_price_eur"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="ask_human",
+        description="Stop and ask a human for help when information is missing or unclear "
+                    "(e.g. unreadable photo). Explain exactly what is needed.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"question": {"type": "string"}},
+            "required": ["question"],
+        },
+    ),
+]
+
+
+class WineComplianceAgent:
+    """
+    The agent. Create it once, then call run(...) for each wine.
+    Every step is recorded in self.trace so the interface can show the agent's
+    reasoning and tool use (useful for the report's screenshots too).
+    """
+
+    def __init__(self, client: genai.Client, retriever: KnowledgeRetriever | None = None):
+        self.client = client
+        self.retriever = retriever or KnowledgeRetriever(client)
+
+    # ---------- tool implementations (called when Gemma asks for them) ----------
+
+    def _tool_read_label(self, args: dict) -> dict:
+        if self.state.get("label"):            # facts were entered manually
+            return {"ok": True, "label": self.state["label"], "note": "Label facts provided by the user."}
+        if not self.state.get("images"):
+            return {"ok": False, "error": "No label photo was provided."}
+        result = read_wine_label(self.client, self.state["images"])
+        if result["ok"]:
+            self.state["label"] = result["label"]
+            # Safeguard: a poor photo, or too many unknown fields, means a human must check.
+            if result["label"].get("image_quality") == "unreadable" or len(result["unreadable_fields"]) > 8:
+                result["warning"] = "Too much of the label is unreadable. Call ask_human."
+        return result
+
+    def _tool_check_label(self, args: dict) -> dict:
+        if not self.state.get("label"):
+            return {"error": "No label facts yet. Call read_label first."}
+        report = check_label_compliance(self.state["label"])
+        self.state["compliance"] = report
+        return report
+
+    def _tool_search_regulations(self, args: dict) -> dict:
+        result = self.retriever.search(args.get("query", ""))
+        # Second safeguard layer: for borderline matches, ask Gemma whether the
+        # passages really answer the question. If not, report "not covered".
+        top = result["results"][0]["score"] if result["results"] else 0
+        if result["results"] and result["method"] == "semantic" and top < BORDERLINE_SCORE:
+            if not self._passages_answer_question(result):
+                result["results"], result["found_relevant_rules"] = [], False
+                result["note"] = "Borderline matches were judged not relevant to the question."
+        # Keep only what Gemma needs (shorter prompts = faster, cheaper, less confusion).
+        result["results"] = [{"source_doc": r["chunk_id"].split("#")[0], "section": r["section"],
+                              "score": r["score"], "text": r["text"]} for r in result["results"]]
+        self.state["retrieved_docs"].update(r["source_doc"] for r in result["results"])
+        return result
+
+    def _passages_answer_question(self, result: dict) -> bool:
+        """Ask Gemma a strict yes/no question: do these passages answer the query?"""
+        passages = "\n---\n".join(r["text"] for r in result["results"])
+        prompt = (f"Question: {result['query']}\n\nPassages:\n{passages}\n\n"
+                  "Do these passages directly answer the question? Reply with only YES or NO.")
+        try:
+            response, _ = call_gemma(self.client, prompt)
+            return (response.text or "").strip().upper().startswith("YES")
+        except RuntimeError:
+            return True   # if Gemma is unavailable, keep the results (already above threshold)
+
+    def _label_value(self, key: str):
+        return (self.state.get("label") or {}).get(key)
+
+    def _tool_calculate_price(self, args: dict) -> dict:
+        style, abv, volume = self._label_value("style"), self._label_value("abv_percent"), self._label_value("volume_ml")
+        if style is None or abv is None:
+            return {"error": "Style or alcohol % unknown, so tax cannot be calculated. Ask a human."}
+        result = calculate_shelf_price(float(args["ex_cellar_zar"]), style, abv, volume or 750,
+                                       **self.state["assumptions"])
+        self.state["price"] = result
+        return result
+
+    def _tool_calculate_max_cellar_price(self, args: dict) -> dict:
+        style, abv, volume = self._label_value("style"), self._label_value("abv_percent"), self._label_value("volume_ml")
+        if style is None or abv is None:
+            return {"error": "Style or alcohol % unknown, so tax cannot be calculated. Ask a human."}
+        result = calculate_max_ex_cellar_price(float(args["target_shelf_price_eur"]), style, abv,
+                                               volume or 750, **self.state["assumptions"])
+        self.state["target_price"] = result
+        return result
+
+    def _tool_ask_human(self, args: dict) -> dict:
+        self.state["human_question"] = args.get("question", "Please review this wine manually.")
+        return {"ok": True, "note": "The question has been passed to the user. Stop and summarise."}
+
+    TOOLS = {
+        "read_label": _tool_read_label,
+        "check_label": _tool_check_label,
+        "search_regulations": _tool_search_regulations,
+        "calculate_price": _tool_calculate_price,
+        "calculate_max_cellar_price": _tool_calculate_max_cellar_price,
+        "ask_human": _tool_ask_human,
+    }
+
+    # ---------- the main loop ----------
+
+    def _log(self, kind: str, **details) -> None:
+        self.trace.append({"step": len(self.trace) + 1, "kind": kind, **details})
+        if self.on_step:
+            self.on_step(self.trace[-1])     # lets the interface show steps live
+
+    def run(self, images: list[tuple[bytes, str]] | None = None,
+            label_facts: dict | None = None, ex_cellar_zar: float | None = None,
+            target_shelf_price_eur: float | None = None, assumptions: dict | None = None,
+            user_question: str = "", on_step=None) -> dict:
+        """Run the agent on one wine. Returns the final report, the trace and the checks."""
+        self.trace, self.on_step = [], on_step
+        self.state = {
+            "images": images or [],
+            "label": LabelData.model_validate(label_facts).model_dump() if label_facts else None,
+            "assumptions": assumptions or {}, "retrieved_docs": set(),
+        }
+        if not images and not label_facts:
+            return {"report": "Please upload a label photo or enter the label details.", "trace": [],
+                    "verification": None, "state": self.state}
+
+        task = ["Assess this South African wine for sale in Ireland."]
+        task.append(f"{len(images)} label photo(s) uploaded (e.g. front and back)." if images else
+                    "The label facts were entered manually and are stored; call read_label to retrieve them.")
+        if ex_cellar_zar:
+            task.append(f"The ex-cellar price is R{ex_cellar_zar} per bottle.")
+        if target_shelf_price_eur:
+            task.append(f"The target Irish shelf price is EUR {target_shelf_price_eur}.")
+        if user_question:
+            task.append(f"The user also asks: {user_question}")
+        contents = [types.Content(role="user", parts=[types.Part.from_text(text=" ".join(task))])]
+
+        config = types.GenerateContentConfig(
+            system_instruction=AGENT_SYSTEM_PROMPT.format(today=date.today().isoformat()),
+            tools=[types.Tool(function_declarations=TOOL_DECLARATIONS)],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            temperature=0.2,   # low temperature = more consistent, less creative answers
+        )
+
+        report = None
+        for _ in range(MAX_AGENT_STEPS):
+            try:
+                response, model_used = call_gemma(self.client, contents, config, models=AGENT_MODELS)
+            except RuntimeError as e:
+                self._log("error", message=str(e))
+                self.state["gemma_unavailable"] = True
+                break
+            if not response.candidates or not response.candidates[0].content:
+                self._log("error", message="Gemma returned an empty answer.")
+                break
+            content = response.candidates[0].content
+            contents.append(content)
+            calls = response.function_calls or []
+
+            # Any text alongside tool calls is Gemma's visible reasoning / plan.
+            text = "".join(p.text for p in content.parts if getattr(p, "text", None))
+            if not calls:
+                # Keep only the report itself: drop any "thinking" Gemma wrote before it.
+                if "## Verdict" in text:
+                    text = text[text.index("## Verdict"):]
+                # Supervisor check: do not accept a report that explains FAIL/ADVISORY
+                # findings without having looked up the rule text (RAG) first.
+                needs_rules = self.state.get("compliance") and any(
+                    f["status"] in ("FAIL", "ADVISORY") for f in self.state["compliance"]["findings"])
+                if needs_rules and not self.state["retrieved_docs"] and not self.state.get("nudged"):
+                    self.state["nudged"] = True
+                    self._log("supervisor", message="Report attempted without retrieving rule text - "
+                                                    "asking Gemma to call search_regulations first.")
+                    contents.append(types.Content(role="user", parts=[types.Part.from_text(
+                        text="Before writing the report, call search_regulations for each FAIL and "
+                             "ADVISORY finding so your explanations are based on the rule text.")]))
+                    continue
+                report = text
+                self._log("final", model=model_used)
+                break
+            if text.strip():
+                self._log("thought", text=text.strip())
+
+            results = []
+            for call in calls:
+                args = dict(call.args or {})
+                self._log("tool_call", tool=call.name, args=args, model=model_used)
+                tool = self.TOOLS.get(call.name)
+                try:
+                    output = tool(self, args) if tool else {"error": f"Unknown tool {call.name}"}
+                except Exception as e:                       # a tool bug must not crash the agent
+                    output = {"error": f"Tool failed: {e}"}
+                self._log("tool_result", tool=call.name, result=output)
+                results.append(types.Part.from_function_response(name=call.name, response={"result": output}))
+            contents.append(types.Content(role="user", parts=results))
+            if self.state.get("human_question"):
+                break
+        else:
+            self._log("error", message=f"Stopped after {MAX_AGENT_STEPS} steps (safety limit).")
+
+        if self.state.get("human_question"):
+            report = (f"## Verdict\nNEEDS HUMAN CHECK\n\n**The agent needs your help:** "
+                      f"{self.state['human_question']}")
+        # Graceful degradation: if Gemma became unavailable part-way through, the tool
+        # results already collected are still valid, so we write a plain report from them.
+        if not report and self.state.get("compliance"):
+            report = build_fallback_report(self.state)
+            self._log("fallback", message="Gemma unavailable - report built directly from tool results.")
+        report = report or "The AI service is busy and the agent could not finish. Please try again shortly."
+
+        verification = verify_report(report, self.state, self.trace)
+        can_revise = not self.state.get("human_question") and not self.state.get("gemma_unavailable")
+        if verification["issues"] and can_revise:
+            report = self._revise_report(contents, config, report, verification)
+            verification = verify_report(report, self.state, self.trace)
+        return {"report": report, "trace": self.trace, "verification": verification, "state": self.state}
+
+    def _revise_report(self, contents, config, report: str, verification: dict) -> str:
+        """Self-correction: send the safeguard findings back to Gemma for one revision."""
+        feedback = ("Your report failed these automatic checks:\n- " + "\n- ".join(verification["issues"])
+                    + "\nRewrite the full report, fixing these problems. Only use numbers and sources "
+                      "from the tool results above. Do not call any tools.")
+        self._log("revision", issues=verification["issues"])
+        contents = contents + [types.Content(role="user", parts=[types.Part.from_text(text=feedback)])]
+        try:
+            response, _ = call_gemma(self.client, contents, config, models=AGENT_MODELS)
+            return response.text or report
+        except RuntimeError:
+            return report
+
+
+def build_fallback_report(state: dict) -> str:
+    """
+    Write the report WITHOUT the language model, straight from the tool results.
+    Used when Gemma is unavailable. Less fluent, but every statement is exact.
+    """
+    compliance = state["compliance"]
+    lines = ["## Verdict", f"{compliance['overall']} (based on {sum(compliance['counts'].values())} rule checks).",
+             "", "## Label findings"]
+    for f in compliance["findings"]:
+        if f["status"] != "PASS":
+            lines.append(f"- **{f['status']}** {f['rule']}: {f['detail']} [{f['source_doc']}]")
+    price, target = state.get("price"), state.get("target_price")
+    if price or target:
+        lines += ["", "## Pricing in Ireland"]
+    if price:
+        b = price["breakdown_eur"]
+        lines.append(f"- Estimated shelf price EUR {price['estimated_shelf_price_eur']} "
+                     f"(legal minimum EUR {price['minimum_legal_price_eur']}); "
+                     f"excise EUR {b['excise_duty_eur']} [02_irish_excise_duty_wine] [01_irish_minimum_unit_pricing]")
+    if target:
+        status = "BELOW the legal minimum" if target["target_below_minimum_price"] else "allowed"
+        lines.append(f"- Target shelf price EUR {target['target_shelf_price_eur']} is {status}; "
+                     f"maximum cellar price ZAR {target['max_ex_cellar_zar']} [10_irish_landed_cost_model]")
+    if price or target:
+        lines.append("- Prices use assumed exchange rate, freight and margins [10_irish_landed_cost_model].")
+    lines += ["", "## Recommended actions", "1. Fix every FAIL finding above before shipping.",
+              "2. Have a compliance officer review this report.",
+              "", "_Written automatically from the tool results because the AI model was busy._"]
+    return "\n".join(lines)
+
+
+# ---------- Safeguards: automatic checks on the final report ----------
+
+def _numbers_in(obj) -> set[float]:
+    """Collect every number that appears anywhere in the tool results."""
+    found = set()
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found |= _numbers_in(v)
+    elif isinstance(obj, (list, tuple, set)):
+        for v in obj:
+            found |= _numbers_in(v)
+    elif isinstance(obj, bool):
+        pass
+    elif isinstance(obj, (int, float)):
+        found.add(round(float(obj), 2))
+    elif isinstance(obj, str):
+        found |= {round(float(n), 2) for n in re.findall(r"\d+(?:\.\d+)?", obj)}
+    return found
+
+
+def verify_report(report: str, state: dict, trace: list) -> dict:
+    """
+    Hallucination safeguards, run on every final report:
+      1. Every euro/rand amount in the report must match a number a tool produced.
+      2. Every cited source document must have actually been used by a tool.
+      3. The verdict must agree with the rule checks (e.g. no "READY" when a check FAILED).
+      4. The report must cite at least one source.
+    Returns a list of issues; an empty list means the report passed.
+    """
+    issues = []
+    tool_numbers = _numbers_in([t.get("result") for t in trace if t["kind"] == "tool_result"])
+    tool_numbers |= _numbers_in([t.get("args") for t in trace if t["kind"] == "tool_call"])
+    tool_numbers |= _numbers_in(state.get("assumptions"))
+
+    # 1. Money amounts (EUR 9.87, €9.87, R95, ZAR 79.19) must come from tool results.
+    amounts = re.findall(r"(?:€|EUR\s?|ZAR\s?|\bR\s?)(\d+(?:[.,]\d+)?)", report)
+    for a in amounts:
+        value = round(float(a.replace(",", "")), 2)
+        if not any(abs(value - n) <= 0.01 for n in tool_numbers):
+            issues.append(f"Amount {a} does not match any tool result (possible invented number).")
+
+    # 2. Citations must refer to documents that tools actually returned or used.
+    used_docs = set(state.get("retrieved_docs", set()))
+    for t in trace:
+        if t["kind"] == "tool_result":
+            used_docs |= set(re.findall(r"\d{2}_[a-z0-9_]+", json.dumps(t["result"], default=str)))
+    # Citations may be single [05_x] or grouped [05_x, 02_y]; collect every document ID.
+    cited = set()
+    for bracket in re.findall(r"\[([^\]]+)\]", report):
+        cited |= set(re.findall(r"\d{2}_[a-z0-9_]+", bracket))
+    for doc in cited - used_docs:
+        issues.append(f"Cites [{doc}] but no tool returned that document.")
+    if not cited and "NEEDS HUMAN CHECK" not in report:
+        issues.append("The report cites no sources.")
+
+    # 3. Verdict consistency with the deterministic rule checks.
+    compliance = state.get("compliance")
+    if compliance:
+        expected = compliance["overall"]
+        verdict_section = report.split("##", 2)[1] if report.count("##") >= 1 else report
+        verdict_upper = verdict_section.upper()
+        wrong = expected not in verdict_upper or (expected == "READY" and "NOT READY" in verdict_upper)
+        if wrong:
+            issues.append(f"Verdict should be '{expected}' according to the rule checks.")
+
+    return {"passed": not issues, "issues": issues, "amounts_checked": len(amounts),
+            "citations_checked": len(cited)}
+
+
+# =============================================================================
+# SECTION 7: STREAMLIT USER INTERFACE
+# =============================================================================
+# Run with:   streamlit run wine_agent.py
+# The interface lets a user upload label photos (or pick a test wine), enter
+# prices, watch the agent work step by step, and review/approve the report.
+# Human-in-the-loop: the report is a DRAFT until a person approves it.
+
+STATUS_ICONS = {"PASS": "✅", "FAIL": "❌", "ADVISORY": "⚠️", "UNKNOWN": "❓"}
+VERDICT_STYLE = {"READY": "success", "NOT READY": "error", "NEEDS HUMAN CHECK": "warning"}
+
+
+def load_test_wines(path: Path = PROJECT_DIR / "data" / "test_wines.csv") -> dict:
+    """Read the demo wines so the app can be tried without photos."""
+    if not path.exists():
+        return {}
+    with open(path, newline="", encoding="utf-8") as f:
+        return {row["wine_id"]: row for row in csv.DictReader(f)}
+
+
+def csv_row_to_label(row: dict) -> dict:
+    """Turn a CSV row (all text) into validated label facts; blank cells mean unknown."""
+    label = {}
+    for key in LabelData.model_fields:
+        value = (row.get(key) or "").strip()
+        label[key] = None if value == "" else (value.lower() == "true" if value.lower() in ("true", "false") else value)
+    return LabelData.model_validate(label).model_dump()
+
+
+def describe_step(step: dict) -> str:
+    """One readable line per agent step, for the live progress panel."""
+    kind = step["kind"]
+    if kind == "thought":
+        return f"💭 **Thinking:** {step['text'][:400]}"
+    if kind == "tool_call":
+        args = f" `{step['args']}`" if step["args"] else ""
+        return f"🔧 **Calls tool:** `{step['tool']}`{args}"
+    if kind == "tool_result":
+        result = step["result"]
+        if step["tool"] == "search_regulations":
+            docs = ", ".join(r["source_doc"] for r in result.get("results", [])) or "no relevant rules"
+            return f"📚 Retrieved ({result.get('method')}): {docs}"
+        if step["tool"] == "check_label":
+            return f"📋 Rule checks: **{result.get('overall')}** {result.get('counts')}"
+        if "estimated_shelf_price_eur" in result:
+            return f"💶 Shelf price EUR {result['estimated_shelf_price_eur']} (legal minimum EUR {result['minimum_legal_price_eur']})"
+        if "max_ex_cellar_zar" in result:
+            return f"💶 Max cellar price R{result['max_ex_cellar_zar']} for target EUR {result['target_shelf_price_eur']}"
+        return f"↩️ Result from `{step['tool']}`: {'ok' if result.get('ok', 'error' not in result) else result.get('error')}"
+    if kind == "supervisor":
+        return f"🧭 **Supervisor:** {step['message']}"
+    if kind == "revision":
+        return f"🛡️ **Safeguard triggered, revising:** {'; '.join(step['issues'])}"
+    if kind == "fallback":
+        return f"🔁 **Fallback:** {step['message']}"
+    if kind == "error":
+        return f"⚠️ {step['message']}"
+    return f"✍️ Final report written by `{step.get('model')}`"
+
+
+BRAND_COLOUR = "#7F3034"   # deep wine red used for the title and the Run button
+
+
+# ---------- live exchange rate ----------
+
+FX_SOURCES = [
+    # (name shown in the citation, URL). Both publish the European Central Bank reference rate.
+    ("European Central Bank reference rate via Frankfurter",
+     "https://api.frankfurter.dev/v1/latest?base=EUR&symbols=ZAR"),
+    ("European Central Bank euro foreign exchange reference rates",
+     "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"),
+]
+
+
+def fetch_zar_per_eur(timeout: float = 8.0) -> dict:
+    """
+    Get today's ZAR per EUR rate. Tries Frankfurter (JSON) and then the ECB's own
+    XML feed. Returns the rate, the date the rate applies to, the source and the
+    time it was retrieved. If both fail, returns the default with ok=False so the
+    interface can say the rate is an assumption.
+    """
+    import requests
+    from datetime import datetime
+    retrieved = datetime.now().strftime("%d %B %Y, %H:%M")
+    for name, url in FX_SOURCES:
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            if url.endswith(".xml"):
+                rate = float(re.search(r"currency=.ZAR.\s+rate=.([\d.]+)", response.text).group(1))
+                rate_date = re.search(r"time=.(\d{4}-\d{2}-\d{2})", response.text).group(1)
+            else:
+                data = response.json()
+                rate, rate_date = float(data["rates"]["ZAR"]), data["date"]
+            return {"ok": True, "rate": round(rate, 4), "rate_date": rate_date,
+                    "source": name, "url": url, "retrieved": retrieved}
+        except Exception:
+            continue
+    return {"ok": False, "rate": DEFAULT_ZAR_PER_EUR, "rate_date": None, "source": None,
+            "url": None, "retrieved": retrieved}
+
+
+# ---------- report downloads (Word and PDF) ----------
+
+def _report_lines(markdown_text: str):
+    """Split the report into (kind, text) pairs: heading, bullet, numbered or paragraph."""
+    for raw in markdown_text.splitlines():
+        line = raw.strip()
+        if not line or line == "---":
+            continue
+        if line.startswith("#"):
+            yield "heading", line.lstrip("#").strip()
+        elif re.match(r"^[-*]\s+", line):
+            yield "bullet", re.sub(r"^[-*]\s+", "", line)
+        elif re.match(r"^\d+\.\s+", line):
+            yield "numbered", line
+        else:
+            yield "paragraph", line
+
+
+def report_to_docx(markdown_text: str, title: str, footer: str) -> bytes:
+    """Build a Word document from the report text (**bold** is kept)."""
+    import io
+    from docx import Document
+    doc = Document()
+    doc.add_heading(title, level=0)
+    for kind, text in _report_lines(markdown_text):
+        if kind == "heading":
+            doc.add_heading(text, level=2)
+            continue
+        style = {"bullet": "List Bullet", "numbered": None, "paragraph": None}[kind]
+        para = doc.add_paragraph(style=style)
+        for i, part in enumerate(re.split(r"\*\*", text)):   # odd parts were inside **...**
+            para.add_run(part).bold = i % 2 == 1
+    doc.add_paragraph().add_run(footer).italic = True
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    return buffer.getvalue()
+
+
+def _latin1(text: str) -> str:
+    """The built-in PDF fonts only cover Latin-1, so swap common symbols for safe text."""
+    for a, b in {"€": "EUR ", "–": "-", "—": "-", "’": "'", "‘": "'", "“": '"', "”": '"', "→": "->"}.items():
+        text = text.replace(a, b)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def report_to_pdf(markdown_text: str, title: str, footer: str) -> bytes:
+    """Build a PDF from the report text (**bold** is kept)."""
+    from fpdf import FPDF
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.multi_cell(0, 9, _latin1(title), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    for kind, text in _report_lines(markdown_text):
+        if kind == "heading":
+            pdf.ln(3)
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.multi_cell(0, 7, _latin1(text), new_x="LMARGIN", new_y="NEXT")
+            continue
+        pdf.set_font("Helvetica", "", 10.5)
+        prefix = "\u00b7 " if kind == "bullet" else ""   # middle dot: a bullet the built-in fonts can print
+        pdf.multi_cell(0, 5.5, _latin1(prefix + text), markdown=True, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1)
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "I", 9.5)
+    pdf.multi_cell(0, 5, _latin1(footer), new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
+
+def main() -> None:
+    import pandas as pd
+    import streamlit as st
+
+    st.set_page_config(page_title="SA Wine → Ireland Agent", page_icon="🍷", layout="wide")
+    # Brand colour on the title and the primary (Run agent) button.
+    st.markdown(f"""<style>
+        .stButton button[kind="primary"] {{background-color: {BRAND_COLOUR}; border-color: {BRAND_COLOUR};}}
+        .stButton button[kind="primary"]:hover {{filter: brightness(1.15);}}
+        h1.brand-title {{color: {BRAND_COLOUR}; padding-bottom: 0;}}
+        </style>""", unsafe_allow_html=True)
+    st.markdown("<h1 class='brand-title'>SA Wine → Ireland Market-Entry Agent</h1>", unsafe_allow_html=True)
+    st.caption("Checks a South African wine label against EU and Irish rules, and works out the "
+               "Irish shelf price. Powered by Gemma. Every finding cites its source.")
+
+    @st.cache_resource(show_spinner="Loading knowledge base...")
+    def get_agent():
+        client = get_client()
+        return (WineComplianceAgent(client) if client else None), client is not None
+
+    agent, has_key = get_agent()
+
+    @st.cache_data(ttl=3600, show_spinner="Fetching today's exchange rate...")
+    def get_exchange_rate():
+        return fetch_zar_per_eur()      # refreshed at most once an hour
+
+    fx = get_exchange_rate()
+
+    # ---------- sidebar: settings and assumptions ----------
+    with st.sidebar:
+        st.header("Settings")
+        st.write("API key:", "found" if has_key else "missing - add it to `.env`")
+        st.subheader("Pricing assumptions")
+        st.caption("These are commercial estimates, not law. Adjust per deal.")
+        assumptions = {
+            "zar_per_eur": st.number_input("Exchange rate (ZAR per EUR)", 5.0, 50.0, fx["rate"], 0.01,
+                                           format="%.4f"),
+        }
+        # Citation for the exchange rate, shown directly under it.
+        if fx["ok"]:
+            st.caption(f"Source: [{fx['source']}]({fx['url']}), rate for {fx['rate_date']}. "
+                       f"Retrieved {fx['retrieved']}. You can edit the rate above.")
+        else:
+            st.caption(f"Live rate unavailable (retried at {fx['retrieved']}). Using the assumed "
+                       f"rate of R{DEFAULT_ZAR_PER_EUR:.2f} per euro; edit it above.")
+        assumptions.update({
+            "freight_eur_per_750ml": st.number_input("Freight + insurance (EUR / 750 ml)", 0.0, 5.0,
+                                                     DEFAULT_FREIGHT_EUR_PER_750ML, 0.05),
+            "importer_margin": st.slider("Importer margin", 0.0, 1.0, DEFAULT_IMPORTER_MARGIN, 0.01),
+            "retailer_margin": st.slider("Retailer margin", 0.0, 1.0, DEFAULT_RETAILER_MARGIN, 0.01),
+            "within_epa_quota": st.checkbox("Within SA-EU duty-free quota", value=True),
+        })
+        st.divider()
+        st.caption(f"Models: {', '.join(AGENT_MODELS)} (with automatic fallback)")
+
+    tab_assess, tab_kb = st.tabs(["Assess a wine", "Knowledge base"])
+
+    # ---------- tab 1: assess a wine ----------
+    with tab_assess:
+        left, right = st.columns([1, 1])
+        with left:
+            source = st.selectbox("Label input", ["Upload label photos", "Use a test wine"],
+                                  index=None, placeholder="Choose an input")
+            images, label_facts, defaults = [], None, {}
+            if source == "Upload label photos":
+                files = st.file_uploader("Front and back label photos", type=["jpg", "jpeg", "png", "webp", "heic"],
+                                         accept_multiple_files=True)
+                for f in files or []:
+                    images.append((f.getvalue(), f.type or "image/jpeg"))
+                if files:
+                    st.image([f.getvalue() for f in files], width=180)
+            elif source == "Use a test wine":
+                wines = load_test_wines()
+                wine_id = st.selectbox("Test wine", list(wines),
+                                       format_func=lambda w: f"{w}: {wines[w]['wine_name'] or '(unreadable photo)'}")
+                row = wines[wine_id]
+                st.info(row["scenario_note"])
+                label_facts = csv_row_to_label(row)
+                defaults = {"zar": float(row["ex_cellar_zar"] or 0), "target": float(row["target_shelf_price_eur"] or 0)}
+        with right:
+            ex_cellar = st.number_input("SA cellar price per bottle (ZAR, 0 = skip)", 0.0, 10000.0,
+                                        defaults.get("zar", 0.0), 1.0)
+            target = st.number_input("Target Irish shelf price (EUR, 0 = skip)", 0.0, 1000.0,
+                                     defaults.get("target", 0.0), 0.5)
+            question = st.text_input("Anything else to ask? (optional)",
+                                     placeholder="e.g. Can the importer details go on a sticker?")
+            run = st.button("Run agent", type="primary", disabled=agent is None, width="stretch")
+
+        if run:
+            if not images and not label_facts:
+                st.warning("Please choose an input: upload at least one label photo or pick a test wine.")
+            else:
+                with st.status("The agent is working...", expanded=True) as status:
+                    result = agent.run(images=images, label_facts=label_facts,
+                                       ex_cellar_zar=ex_cellar or None, target_shelf_price_eur=target or None,
+                                       assumptions=assumptions, user_question=question,
+                                       on_step=lambda s: st.markdown(describe_step(s)))
+                    status.update(label=f"Done in {len(result['trace'])} steps", state="complete", expanded=False)
+                st.session_state["result"] = result
+
+        result = st.session_state.get("result")
+        if result:
+            state, v = result["state"], result["verification"]
+            st.divider()
+            compliance = state.get("compliance")
+            if compliance:
+                verdict = compliance["overall"]
+                getattr(st, VERDICT_STYLE[verdict])(f"**Verdict (from rule checks): {verdict}**")
+
+            col_report, col_detail = st.columns([3, 2])
+            with col_report:
+                st.subheader("Draft report")
+                # Shrink the report's "## " headings so they sit neatly under this subheader.
+                st.markdown(re.sub(r"^## ", "#### ", result["report"], flags=re.MULTILINE))
+            with col_detail:
+                st.subheader("Safeguard checks")
+                if v and v["passed"]:
+                    st.success(f"Passed: {v['amounts_checked']} amounts and {v['citations_checked']} "
+                               "citations verified against tool results.")
+                elif v:
+                    st.error("Issues found:\n\n- " + "\n- ".join(v["issues"]))
+                if compliance:
+                    st.subheader("Rule checks")
+                    st.dataframe(pd.DataFrame([{"": STATUS_ICONS[f["status"]], "Rule": f["rule"],
+                                                "Detail": f["detail"], "Source": f["source_doc"]}
+                                               for f in compliance["findings"]]),
+                                 hide_index=True, width="stretch")
+                if state.get("price"):
+                    st.subheader("Price build-up (per bottle)")
+                    breakdown = state["price"]["breakdown_eur"]
+                    st.dataframe(pd.DataFrame({"Step": [k.replace("_eur", "").replace("_", " ") for k in breakdown],
+                                               "EUR": list(breakdown.values())}), hide_index=True)
+                    st.metric("Estimated shelf price", f"EUR {state['price']['estimated_shelf_price_eur']}",
+                              f"legal minimum EUR {state['price']['minimum_legal_price_eur']}", delta_color="off")
+
+            with st.expander("Full agent trace (every step and tool result)"):
+                st.json(result["trace"], expanded=False)
+
+            # Human-in-the-loop approval before the report can be used.
+            st.subheader("Human review")
+            reviewer = st.text_input("Reviewer name")
+            approved = st.checkbox("I have reviewed this report and approve it.")
+            ready = bool(approved and reviewer)
+            footer = (f"Approved by {reviewer} on {date.today():%d %B %Y}. Prepared with the SA Wine to "
+                      "Ireland Market-Entry Agent (Gemma); prices rest on the stated assumptions.")
+            title = "Irish market-entry report"
+            if state.get("label") and state["label"].get("wine_name"):
+                title += f": {state['label'].get('producer') or ''} {state['label']['wine_name']}".rstrip()
+            col_word, col_pdf, _ = st.columns([1, 1, 3])
+            with col_word:
+                st.download_button("Download Word report",
+                                   report_to_docx(result["report"], title, footer) if ready else b"",
+                                   file_name="wine_report.docx", disabled=not ready,
+                                   mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            with col_pdf:
+                st.download_button("Download PDF report",
+                                   report_to_pdf(result["report"], title, footer) if ready else b"",
+                                   file_name="wine_report.pdf", disabled=not ready, mime="application/pdf")
+            if not ready:
+                st.caption("Enter a reviewer name and tick the approval box to enable the downloads.")
+
+    # ---------- tab 2: browse and search the knowledge base ----------
+    with tab_kb:
+        st.write("These are the documents the agent retrieves rules from (RAG).")
+        query = st.text_input("Search the rules", placeholder="e.g. How much tax is charged on bubbly wine?")
+        if query and agent:
+            found = agent.retriever.search(query)
+            st.caption(f"Method: {found['method']} · confidence: {found['confidence']}")
+            if not found["results"]:
+                st.warning("No relevant rules found in the knowledge base.")
+            for r in found["results"]:
+                with st.expander(f"{r['score']:.2f} · {r['doc_title']} › {r['section']}"):
+                    st.markdown(r["text"])
+                    st.caption(f"Source: {r['source']} (verified {r['last_verified']})")
+        for path in sorted(KNOWLEDGE_BASE_DIR.glob("*.md")):
+            meta, body = parse_front_matter(path.read_text(encoding="utf-8"))
+            with st.expander(meta.get("title", path.stem)):
+                st.markdown(body)
+                st.caption(f"Source: {meta.get('source')} · last verified {meta.get('last_verified')}")
+
+
+if __name__ == "__main__":
+    # `streamlit run wine_agent.py` starts the interface. Running it with plain
+    # `python wine_agent.py` just explains how to start it.
+    from streamlit.runtime import exists as running_in_streamlit
+    if running_in_streamlit():
+        main()
+    else:
+        print("Start the interface with:  streamlit run wine_agent.py")

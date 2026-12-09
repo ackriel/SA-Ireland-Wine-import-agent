@@ -1,7 +1,7 @@
 ---
 title: South Africa to EU - Wine trade under the SADC-EU Economic Partnership Agreement
 jurisdiction: South Africa / European Union
-source: EU-SADC EPA (in force Oct 2016) - https://trade.ec.europa.eu/access-to-markets/en/content/eu-southern-african-development-community-sadc-economic-partnership-agreement-epa ; tralac overview - https://tralac.org/discussions/article/11932-overview-of-south-africa-s-wine-opportunities-under-the-eu-sadc-economic-partnership-agreement.html
+source: EU-SADC EPA (in force Oct 2016) - https://trade.ec.europa.eu/access-to-markets/en/content/eu-southern-african-development-community-sadc-economic-partnership-agreement-epa ; tralac overview - https://tralac.org/discussions/article/11932-overview-of-south-africa-s-wine-opportunities-under-the-eu-sadc-economic-partnership-agreement.html ; SA Wine, "SADC-EU Economic Partnership: a boost for South Africa's wine industry" (30 Sept 2024, updated 5 Nov 2025) - https://sawine.co.za/sadc-eu-economic-partnership-a-boost-for-south-africas-wine-industry/
 last_verified: 2026-12-09
 ---
 
@@ -13,6 +13,20 @@ Under the SADC-EU Economic Partnership Agreement, South Africa has an annual
 110 million litres (77 million bottled, 33 million bulk), increasing each year by
 1,059,000 litres (741,300 bottled, 317,700 bulk). The quota has applied since
 1 November 2016.
+
+## How much of the quota is used
+South Africa's wine industry body (SA Wine) reported that about **119 million litres** of
+wine were set for export to the EU in 2024, roughly 70% packaged (bottled) and 30% bulk.
+By 2024 the quota had grown to about 118.5 million litres (110 million plus eight annual
+increases of 1,059,000 litres; this total is a calculation, not an official figure). So
+exports are close to the duty-free quota, and late-year shipments may not get the
+duty-free rate. Importers should confirm quota availability before assuming zero customs
+duty.
+
+## Support for new exporters
+SA Wine also reported a EUR 10 million EU-supported fund, backed by the Land Bank and
+launched in October 2024, offering grants and equity finance to black-owned wine and
+spirits brands entering export markets.
 
 ## Above the quota
 Wine imported once the quota is used up pays the EU's standard (MFN) customs duty.

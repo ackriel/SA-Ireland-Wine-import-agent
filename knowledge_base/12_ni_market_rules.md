@@ -1,7 +1,7 @@
 ---
 title: Northern Ireland - Labelling, minimum pricing, health warnings and customs for wine
 jurisdiction: Northern Ireland (United Kingdom)
-source: Windsor Framework and EU wine law in NI - DEFRA explanatory memorandum COM(2025)137, NI Assembly - https://www.niassembly.gov.uk/globalassets/committee-blocks/windsor-framework-democratic-scrutiny-committee/com2025137/explanatory-memorandum-wine.pdf ; VI-1 for NI - https://gov.uk/guidance/importing-selling-and-labelling-wine ; minimum unit pricing - BBC News NI 24 March 2026 via https://www.aol.com/articles/alcohol-minimum-pricing-no-longer-130634049.html ; UK Internal Market Scheme - https://www.gov.uk/guidance/check-if-you-can-declare-goods-you-bring-into-northern-ireland-not-at-risk-of-moving-to-the-eu ; UK-SACUM wine quota - https://www.sanews.gov.za/south-africa/deputy-president-calls-uk-raise-tariff-free-quota-wine-sugar-sa
+source: Windsor Framework and EU wine law in NI - DEFRA explanatory memorandum COM(2025)137, NI Assembly - https://www.niassembly.gov.uk/globalassets/committee-blocks/windsor-framework-democratic-scrutiny-committee/com2025137/explanatory-memorandum-wine.pdf ; VI-1 for NI - https://gov.uk/guidance/importing-selling-and-labelling-wine ; minimum unit pricing - NI Assembly Minutes of Proceedings, 24 March 2026 (Minister of Health statement, item 3.1) - https://www.niassembly.gov.uk/assembly-business/minutes-of-proceedings/2025-26/tuesday-24-march-2026/ and Department of Health NI, FOI response 0113/2026 - https://www.health-ni.gov.uk/sites/default/files/2026-06/FOI%200113%202026.pdf ; UK Internal Market Scheme - https://www.gov.uk/guidance/check-if-you-can-declare-goods-you-bring-into-northern-ireland-not-at-risk-of-moving-to-the-eu ; UK-SACUM wine quota - https://www.sanews.gov.za/south-africa/deputy-president-calls-uk-raise-tariff-free-quota-wine-sugar-sa
 last_verified: 2026-12-09
 ---
 
@@ -22,9 +22,11 @@ Ireland. A wine sold only in Northern Ireland does not need them. A single label
 whole island can still carry them, since they are not prohibited in NI.
 
 ## No minimum unit pricing in Northern Ireland
-Northern Ireland has no minimum unit price for alcohol. In March 2026 the Health Minister
-said MUP is "no longer deliverable" before the next Assembly election because the
-Executive parties could not agree. A wine can therefore be sold below the Republic's
+Northern Ireland has no minimum unit price for alcohol. The Department of Health confirms
+MUP was considered but never introduced. On 24 March 2026 the Minister of Health made a
+statement to the Assembly that "it had not been possible to secure Executive agreement
+for the introduction of MUP". Any future move would need a later Executive and Minister to
+agree. A wine can therefore be sold below the Republic's
 EUR 0.10-per-gram floor in NI. This creates a cross-border price gap.
 
 ## Import document

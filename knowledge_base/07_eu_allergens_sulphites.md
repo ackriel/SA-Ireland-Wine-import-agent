@@ -2,7 +2,7 @@
 title: EU - Allergen labelling for wine (sulphites, egg, milk)
 jurisdiction: European Union (applies in Ireland)
 source: Regulation (EU) No 1169/2011 Annex II; Delegated Regulation (EU) 2019/33 Article 41 and Annex I - https://eur-lex.europa.eu/eli/reg_del/2019/33/oj
-last_verified: 2026-12-06
+last_verified: 2026-12-09
 ---
 
 # Allergen labelling on wine

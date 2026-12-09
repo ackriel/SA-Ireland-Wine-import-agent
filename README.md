@@ -3,6 +3,8 @@
 An agentic AI assistant (powered by Google's **Gemma** model) that checks whether a South African
 wine is ready for the Irish market: it reads the label photo, checks it against EU and Irish rules
 using RAG, and works out the Irish shelf price including excise, VAT and minimum unit pricing.
+It can also compare the Republic of Ireland with Northern Ireland (UK duty and VAT, no minimum
+unit price, no Irish health warnings) and check a whole CSV of wines at once in batch mode.
 
 ## Setup (VS Code)
 
@@ -26,13 +28,16 @@ using RAG, and works out the Irish shelf price including excise, VAT and minimum
 streamlit run wine_agent.py
 ```
 Your browser opens the interface. Upload front/back label photos (or pick a test wine),
-enter prices, and click **Run agent**.
+enter prices, and click **Run agent**. Tick **Also compare with Northern Ireland** for the
+side-by-side comparison. The **Batch mode** tab takes a CSV in the same format as
+`data/test_wines.csv` and returns one summary table (rule checks and prices, no Gemma calls).
 
 Command-line tests:
 ```bash
 python test_rag.py        # RAG search only
 python test_tools.py      # rule checks and pricing on the 6 test wines (no API key needed)
 python test_agent.py W2   # full agent on a test wine
+python test_agent.py W2 --ni   # full agent, including the Northern Ireland comparison
 ```
 
 ## Project layout

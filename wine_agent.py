@@ -66,7 +66,7 @@ INDEX_CACHE_FILE = PROJECT_DIR / ".rag_index.json"    # saved embeddings (git-ig
 GEMMA_MODELS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemma-3-27b-it"]
 # The agent loop needs native tool calling, which the Gemma 4 models support.
 AGENT_MODELS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
-MAX_AGENT_STEPS = 10          # hard limit on tool calls, so the agent can never loop forever
+MAX_AGENT_STEPS = 12          # hard limit on tool calls, so the agent can never loop forever
 BORDERLINE_SCORE = 0.72       # RAG results below this get a second "does this answer it?" check
 
 # Embedding model used to turn text into vectors for semantic search.
@@ -332,8 +332,21 @@ MFN_CUSTOMS_EUR_PER_LITRE = 0.14   # doc 08: approx. EU duty if EPA quota is use
 HEALTH_LABELS_MANDATORY_FROM = date(2028, 9, 3)   # doc 04
 INGREDIENT_RULES_FIRST_VINTAGE = 2024              # doc 06
 
+# ---- Northern Ireland constants (sources: knowledge_base documents 11 and 12) ----
+UK_DUTY_GBP_PER_LITRE_ALCOHOL = {  # doc 11: UK Alcohol Duty on wine from 1 Feb 2026, per litre of pure alcohol
+    "up_to_1.2": 0.00,
+    "1.3_to_below_3.5": 9.96,
+    "3.5_to_below_8.5": 26.61,
+    "8.5_to_22": 30.62,
+    "above_22": 33.99,
+}
+UK_DUTY_UPRATING = (date(2027, 2, 1), 0.0455)   # doc 11: all rates rise 4.55% from 1 Feb 2027
+UK_VAT_RATE = 0.20                 # doc 11: UK standard VAT rate, applies in NI
+UK_MFN_CUSTOMS_GBP_PER_LITRE = 0.10   # doc 12: UK tariff GBP 10/hl if the UK quota is used up
+
 # Default commercial assumptions (doc 10). These are NOT law and can be changed in the UI.
 DEFAULT_ZAR_PER_EUR = 20.0         # exchange rate assumption - update to the current rate
+DEFAULT_GBP_PER_EUR = 0.87         # exchange rate assumption for Northern Ireland prices
 DEFAULT_FREIGHT_EUR_PER_750ML = 0.35
 DEFAULT_IMPORTER_MARGIN = 0.25     # 25% on landed cost
 DEFAULT_RETAILER_MARGIN = 0.30     # 30% on importer's price
@@ -604,6 +617,150 @@ def check_label_compliance(label: dict, check_date: date | None = None) -> dict:
     }
 
 
+# ---------- Tool 6: Northern Ireland vs Republic of Ireland ----------
+# Northern Ireland is in the UK for tax (UK duty and VAT, in pounds) but, under the
+# Windsor Framework, still follows EU wine labelling rules. Irish health warnings and
+# Irish minimum unit pricing do not apply there (docs 11 and 12).
+
+def calculate_uk_alcohol_duty(abv_percent: float, volume_ml: float, on_date: date | None = None) -> dict:
+    """TOOL: UK Alcohol Duty for one bottle sold in Northern Ireland (doc 11).
+    UK duty is charged per litre of PURE ALCOHOL, so stronger wines pay more."""
+    on_date = on_date or date.today()
+    if abv_percent <= 1.2:
+        band = "up_to_1.2"
+    elif abv_percent < 3.5:
+        band = "1.3_to_below_3.5"
+    elif abv_percent < 8.5:
+        band = "3.5_to_below_8.5"
+    elif abv_percent <= 22:
+        band = "8.5_to_22"
+    else:
+        band = "above_22"
+    rate = UK_DUTY_GBP_PER_LITRE_ALCOHOL[band]
+    uprated = on_date >= UK_DUTY_UPRATING[0]
+    if uprated:
+        rate = round(rate * (1 + UK_DUTY_UPRATING[1]), 2)
+    litres_alcohol = volume_ml / 1000 * abv_percent / 100
+    return {
+        "band": band,
+        "litres_of_alcohol": round(litres_alcohol, 4),
+        "rate_gbp_per_litre_alcohol": rate,
+        "rate_is_estimated_uprating": uprated,
+        "duty_gbp": round(litres_alcohol * rate, 2),
+        "source_doc": "11_ni_alcohol_duty_and_vat",
+    }
+
+
+def calculate_ni_shelf_price(
+    ex_cellar_zar: float, abv_percent: float, volume_ml: float = 750,
+    zar_per_eur: float = DEFAULT_ZAR_PER_EUR, gbp_per_eur: float = DEFAULT_GBP_PER_EUR,
+    within_epa_quota: bool = True, importer_margin: float = DEFAULT_IMPORTER_MARGIN,
+    retailer_margin: float = DEFAULT_RETAILER_MARGIN,
+    freight_eur_per_750ml: float = DEFAULT_FREIGHT_EUR_PER_750ML, **_unused,
+) -> dict:
+    """TOOL: Expected Northern Ireland shelf price in pounds, built up the same way as
+    the Irish price (doc 10) but with UK duty and 20% VAT (docs 11, 12). There is no
+    minimum unit price in Northern Ireland."""
+    steps = {}
+    steps["ex_cellar_gbp"] = ex_cellar_zar / zar_per_eur * gbp_per_eur
+    steps["freight_insurance_gbp"] = freight_eur_per_750ml * gbp_per_eur * volume_ml / 750
+    steps["customs_duty_gbp"] = 0.0 if within_epa_quota else UK_MFN_CUSTOMS_GBP_PER_LITRE * volume_ml / 1000
+    steps["uk_alcohol_duty_gbp"] = calculate_uk_alcohol_duty(abv_percent, volume_ml)["duty_gbp"]
+    landed = sum(steps.values())
+    steps["importer_margin_gbp"] = landed * importer_margin
+    importer_price = landed + steps["importer_margin_gbp"]
+    steps["retailer_margin_gbp"] = importer_price * retailer_margin
+    net_retail = importer_price + steps["retailer_margin_gbp"]
+    steps["vat_gbp"] = net_retail * UK_VAT_RATE
+    shelf = net_retail + steps["vat_gbp"]
+    return {
+        "breakdown_gbp": {k: round(v, 2) for k, v in steps.items()},
+        "estimated_shelf_price_gbp": round(shelf, 2),
+        "estimated_shelf_price_eur_equivalent": round(shelf / gbp_per_eur, 2),
+        "minimum_legal_price": "None - Northern Ireland has no minimum unit pricing.",
+        "assumptions": {"zar_per_eur": zar_per_eur, "gbp_per_eur": gbp_per_eur,
+                        "within_duty_free_quota": within_epa_quota},
+        "source_docs": ["11_ni_alcohol_duty_and_vat", "12_ni_market_rules", "10_irish_landed_cost_model"],
+    }
+
+
+def check_label_compliance_ni(label: dict, check_date: date | None = None) -> dict:
+    """TOOL: Label checks for Northern Ireland. The EU checks are the same as for the
+    Republic (Windsor Framework, doc 12), but Irish health warnings are not required."""
+    report = check_label_compliance(label, check_date)
+    findings = []
+    for f in report["findings"]:
+        if f["rule"] == "Irish health warnings":
+            f = _finding("Irish health warnings", "PASS",
+                         "Not required in Northern Ireland (Irish law covers sales in the State only).",
+                         "12_ni_market_rules")
+        elif f["rule"] == "Importer name and address" and f["status"] == "FAIL":
+            f = {**f, "detail": "Imported wines must name the importer. Can be added with a sticker."}
+        findings.append(f)
+    counts = Counter(f["status"] for f in findings)
+    return {
+        "overall": "NOT READY" if counts["FAIL"] else ("NEEDS HUMAN CHECK" if counts["UNKNOWN"] else "READY"),
+        "counts": dict(counts),
+        "findings": findings,
+    }
+
+
+def _roi_assumptions(assumptions: dict | None) -> dict:
+    """The Irish price functions take every assumption except the pound rate."""
+    return {k: v for k, v in (assumptions or {}).items() if k != "gbp_per_eur"}
+
+
+def compare_markets(label: dict, ex_cellar_zar: float | None = None, assumptions: dict | None = None) -> dict:
+    """
+    TOOL: Side-by-side comparison of the Republic of Ireland and Northern Ireland for
+    one wine: rule-check verdicts, the label items that differ, tax and shelf price.
+    Every figure comes from the deterministic tools above.
+    """
+    assumptions = assumptions or {}
+    L = LabelData.model_validate(label)
+    roi_checks, ni_checks = check_label_compliance(label), check_label_compliance_ni(label)
+    roi_status = {f["rule"]: f["status"] for f in roi_checks["findings"]}
+    differences = [{"rule": f["rule"], "republic_of_ireland": roi_status.get(f["rule"]),
+                    "northern_ireland": f["status"], "why": f["detail"], "source_doc": f["source_doc"]}
+                   for f in ni_checks["findings"] if roi_status.get(f["rule"]) != f["status"]]
+    result = {
+        "republic_of_ireland": {
+            "verdict": roi_checks["overall"], "currency": "EUR", "vat_rate": VAT_RATE,
+            "minimum_unit_pricing": "Yes - EUR 0.10 per gram of alcohol",
+            "health_warnings": f"Required from {HEALTH_LABELS_MANDATORY_FROM:%d %B %Y}",
+        },
+        "northern_ireland": {
+            "verdict": ni_checks["overall"], "currency": "GBP", "vat_rate": UK_VAT_RATE,
+            "minimum_unit_pricing": "None",
+            "health_warnings": "Not required",
+        },
+        "label_rule_differences": differences,
+        "source_docs": ["11_ni_alcohol_duty_and_vat", "12_ni_market_rules", "01_irish_minimum_unit_pricing",
+                        "02_irish_excise_duty_wine", "03_irish_vat_alcohol", "04_irish_health_warning_labels_2028"],
+    }
+    if L.style is None or L.abv_percent is None:
+        result["pricing"] = "Style or alcohol % unknown, so tax and prices cannot be compared."
+        return result
+    volume = L.volume_ml or 750
+    roi_excise = calculate_excise_duty(L.style, L.abv_percent, volume)
+    ni_duty = calculate_uk_alcohol_duty(L.abv_percent, volume)
+    result["republic_of_ireland"].update({"duty_per_bottle_eur": roi_excise["duty_eur"],
+                                          "duty_basis": f"EUR {roi_excise['rate_eur_per_hectolitre']} per hectolitre of wine",
+                                          "minimum_legal_price_eur": calculate_minimum_unit_price(volume, L.abv_percent)["minimum_price_eur"]})
+    result["northern_ireland"].update({"duty_per_bottle_gbp": ni_duty["duty_gbp"],
+                                       "duty_basis": f"GBP {ni_duty['rate_gbp_per_litre_alcohol']} per litre of pure alcohol"})
+    if ex_cellar_zar:
+        roi_price = calculate_shelf_price(ex_cellar_zar, L.style, L.abv_percent, volume, **_roi_assumptions(assumptions))
+        ni_price = calculate_ni_shelf_price(ex_cellar_zar, L.abv_percent, volume, **assumptions)
+        gap = roi_price["estimated_shelf_price_eur"] - ni_price["estimated_shelf_price_eur_equivalent"]
+        result["republic_of_ireland"]["estimated_shelf_price_eur"] = roi_price["estimated_shelf_price_eur"]
+        result["northern_ireland"]["estimated_shelf_price_gbp"] = ni_price["estimated_shelf_price_gbp"]
+        result["northern_ireland"]["estimated_shelf_price_eur_equivalent"] = ni_price["estimated_shelf_price_eur_equivalent"]
+        result["price_gap_eur"] = round(gap, 2)
+        result["cheaper_market"] = "Northern Ireland" if gap > 0 else "Republic of Ireland"
+    return result
+
+
 # =============================================================================
 # SECTION 6: THE AGENT LOOP AND SAFEGUARDS
 # =============================================================================
@@ -633,6 +790,8 @@ HOW TO WORK:
    Base your explanation on the retrieved text.
 6. If a cellar price was given, call calculate_price. If a target shelf price was given,
    call calculate_max_cellar_price.
+7. If asked to compare with Northern Ireland, call compare_markets once, and call
+   search_regulations about the Northern Ireland rules before explaining them.
 
 STRICT RULES (to avoid mistakes):
 - NEVER calculate or invent numbers yourself. Only quote numbers returned by tools.
@@ -650,6 +809,9 @@ Bullet list of every FAIL, UNKNOWN and ADVISORY finding: what the rule says (fro
 retrieved text), the fix, and the citation. Cite one document per bracket.
 ## Pricing in Ireland
 Shelf price, legal minimum price, excise band and key assumptions (only if calculated).
+## Northern Ireland vs Republic of Ireland
+ONLY if a comparison was requested: verdicts, label rules that differ, duty and prices in
+both markets (EUR and GBP, from compare_markets), with citations.
 ## Recommended actions
 Numbered, most important first.
 """
@@ -697,6 +859,13 @@ TOOL_DECLARATIONS = [
             "properties": {"target_shelf_price_eur": {"type": "number"}},
             "required": ["target_shelf_price_eur"],
         },
+    ),
+    types.FunctionDeclaration(
+        name="compare_markets",
+        description="Compare selling this wine in Northern Ireland (UK duty and VAT in GBP, EU label "
+                    "rules, no Irish health warnings, no minimum unit price) with the Republic of Ireland. "
+                    "Uses the stored label facts, cellar price and assumptions. Takes no arguments.",
+        parameters_json_schema={"type": "object", "properties": {}},
     ),
     types.FunctionDeclaration(
         name="ask_human",
@@ -778,7 +947,7 @@ class WineComplianceAgent:
         if style is None or abv is None:
             return {"error": "Style or alcohol % unknown, so tax cannot be calculated. Ask a human."}
         result = calculate_shelf_price(float(args["ex_cellar_zar"]), style, abv, volume or 750,
-                                       **self.state["assumptions"])
+                                       **_roi_assumptions(self.state["assumptions"]))
         self.state["price"] = result
         return result
 
@@ -787,8 +956,15 @@ class WineComplianceAgent:
         if style is None or abv is None:
             return {"error": "Style or alcohol % unknown, so tax cannot be calculated. Ask a human."}
         result = calculate_max_ex_cellar_price(float(args["target_shelf_price_eur"]), style, abv,
-                                               volume or 750, **self.state["assumptions"])
+                                               volume or 750, **_roi_assumptions(self.state["assumptions"]))
         self.state["target_price"] = result
+        return result
+
+    def _tool_compare_markets(self, args: dict) -> dict:
+        if not self.state.get("label"):
+            return {"error": "No label facts yet. Call read_label first."}
+        result = compare_markets(self.state["label"], self.state.get("ex_cellar_zar"), self.state["assumptions"])
+        self.state["comparison"] = result
         return result
 
     def _tool_ask_human(self, args: dict) -> dict:
@@ -801,6 +977,7 @@ class WineComplianceAgent:
         "search_regulations": _tool_search_regulations,
         "calculate_price": _tool_calculate_price,
         "calculate_max_cellar_price": _tool_calculate_max_cellar_price,
+        "compare_markets": _tool_compare_markets,
         "ask_human": _tool_ask_human,
     }
 
@@ -814,13 +991,14 @@ class WineComplianceAgent:
     def run(self, images: list[tuple[bytes, str]] | None = None,
             label_facts: dict | None = None, ex_cellar_zar: float | None = None,
             target_shelf_price_eur: float | None = None, assumptions: dict | None = None,
-            user_question: str = "", on_step=None) -> dict:
+            user_question: str = "", compare_ni: bool = False, on_step=None) -> dict:
         """Run the agent on one wine. Returns the final report, the trace and the checks."""
         self.trace, self.on_step = [], on_step
         self.state = {
             "images": images or [],
             "label": LabelData.model_validate(label_facts).model_dump() if label_facts else None,
             "assumptions": assumptions or {}, "retrieved_docs": set(),
+            "ex_cellar_zar": ex_cellar_zar,
         }
         if not images and not label_facts:
             return {"report": "Please upload a label photo or enter the label details.", "trace": [],
@@ -833,6 +1011,9 @@ class WineComplianceAgent:
             task.append(f"The ex-cellar price is R{ex_cellar_zar} per bottle.")
         if target_shelf_price_eur:
             task.append(f"The target Irish shelf price is EUR {target_shelf_price_eur}.")
+        if compare_ni:
+            task.append("Also compare selling it in Northern Ireland with the Republic of Ireland "
+                        "(call compare_markets) and include the Northern Ireland section in the report.")
         if user_question:
             task.append(f"The user also asks: {user_question}")
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=" ".join(task))])]
@@ -956,6 +1137,18 @@ def build_fallback_report(state: dict) -> str:
                      f"maximum cellar price ZAR {target['max_ex_cellar_zar']} [10_irish_landed_cost_model]")
     if price or target:
         lines.append("- Prices use assumed exchange rate, freight and margins [10_irish_landed_cost_model].")
+    comparison = state.get("comparison")
+    if comparison:
+        roi, ni = comparison["republic_of_ireland"], comparison["northern_ireland"]
+        lines += ["", "## Northern Ireland vs Republic of Ireland",
+                  f"- Verdict: Republic {roi['verdict']}, Northern Ireland {ni['verdict']} [12_ni_market_rules]"]
+        for d in comparison["label_rule_differences"]:
+            lines.append(f"- {d['rule']}: Republic {d['republic_of_ireland']}, Northern Ireland "
+                         f"{d['northern_ireland']} [{d['source_doc']}]")
+        if "estimated_shelf_price_gbp" in ni:
+            lines.append(f"- Shelf price: Republic EUR {roi['estimated_shelf_price_eur']}, Northern Ireland "
+                         f"GBP {ni['estimated_shelf_price_gbp']} (about EUR {ni['estimated_shelf_price_eur_equivalent']}) "
+                         f"[11_ni_alcohol_duty_and_vat]")
     lines += ["", "## Recommended actions", "1. Fix every FAIL finding above before shipping.",
               "2. Have a compliance officer review this report.",
               "", "_Written automatically from the tool results because the AI model was busy._"]
@@ -996,8 +1189,8 @@ def verify_report(report: str, state: dict, trace: list) -> dict:
     tool_numbers |= _numbers_in([t.get("args") for t in trace if t["kind"] == "tool_call"])
     tool_numbers |= _numbers_in(state.get("assumptions"))
 
-    # 1. Money amounts (EUR 9.87, €9.87, R95, ZAR 79.19) must come from tool results.
-    amounts = re.findall(r"(?:€|EUR\s?|ZAR\s?|\bR\s?)(\d+(?:[.,]\d+)?)", report)
+    # 1. Money amounts (EUR 9.87, €9.87, R95, ZAR 79.19, £7.50, GBP 7.50) must come from tool results.
+    amounts = re.findall(r"(?:€|£|EUR\s?|GBP\s?|ZAR\s?|\bR\s?)(\d+(?:[.,]\d+)?)", report)
     for a in amounts:
         value = round(float(a.replace(",", "")), 2)
         if not any(abs(value - n) <= 0.01 for n in tool_numbers):
@@ -1039,7 +1232,12 @@ def verify_report(report: str, state: dict, trace: list) -> dict:
 # prices, watch the agent work step by step, and review/approve the report.
 # Human-in-the-loop: the report is a DRAFT until a person approves it.
 
-STATUS_ICONS = {"PASS": "✅", "FAIL": "❌", "ADVISORY": "⚠️", "UNKNOWN": "❓"}
+# Plain symbols (not emojis) for the rule-check table, each shown in its own colour.
+STATUS_ICONS = {"PASS": "✓", "FAIL": "✕", "ADVISORY": "!", "UNKNOWN": "?"}
+STATUS_COLOURS = {"✓": "#0C5A44",   # the green of Streamlit's "Passed" message
+                  "✕": "#C53948",   # same red as the selected tab heading
+                  "!": "#956B0F",   # the amber of Streamlit's warning message
+                  "?": "#808495"}   # grey for "could not be read"
 VERDICT_STYLE = {"READY": "success", "NOT READY": "error", "NEEDS HUMAN CHECK": "warning"}
 
 
@@ -1061,37 +1259,82 @@ def csv_row_to_label(row: dict) -> dict:
 
 
 def describe_step(step: dict) -> str:
-    """One readable line per agent step, for the live progress panel."""
+    """One readable line per agent step, for the live progress panel.
+    Gemma's actions are in bold; results that come back are marked with "->"."""
     kind = step["kind"]
     if kind == "thought":
-        return f"💭 **Thinking:** {step['text'][:400]}"
+        text = step["text"]
+        if len(text) > 400:     # keep the panel short; cut at a word boundary
+            text = text[:400].rsplit(" ", 1)[0] + " ..."
+        return f"**Thinking:** {text}"
     if kind == "tool_call":
         args = f" `{step['args']}`" if step["args"] else ""
-        return f"🔧 **Calls tool:** `{step['tool']}`{args}"
+        return f"**Calls tool:** `{step['tool']}`{args}"
     if kind == "tool_result":
         result = step["result"]
         if step["tool"] == "search_regulations":
             docs = ", ".join(r["source_doc"] for r in result.get("results", [])) or "no relevant rules"
-            return f"📚 Retrieved ({result.get('method')}): {docs}"
+            return f"-> Retrieved ({result.get('method')}): {docs}"
         if step["tool"] == "check_label":
-            return f"📋 Rule checks: **{result.get('overall')}** {result.get('counts')}"
+            return f"-> Rule checks: **{result.get('overall')}** {result.get('counts')}"
         if "estimated_shelf_price_eur" in result:
-            return f"💶 Shelf price EUR {result['estimated_shelf_price_eur']} (legal minimum EUR {result['minimum_legal_price_eur']})"
+            return f"-> Shelf price EUR {result['estimated_shelf_price_eur']} (legal minimum EUR {result['minimum_legal_price_eur']})"
         if "max_ex_cellar_zar" in result:
-            return f"💶 Max cellar price R{result['max_ex_cellar_zar']} for target EUR {result['target_shelf_price_eur']}"
-        return f"↩️ Result from `{step['tool']}`: {'ok' if result.get('ok', 'error' not in result) else result.get('error')}"
+            return f"-> Max cellar price R{result['max_ex_cellar_zar']} for target EUR {result['target_shelf_price_eur']}"
+        return f"-> Result from `{step['tool']}`: {'ok' if result.get('ok', 'error' not in result) else result.get('error')}"
     if kind == "supervisor":
-        return f"🧭 **Supervisor:** {step['message']}"
+        return f"**Supervisor:** {step['message']}"
     if kind == "revision":
-        return f"🛡️ **Safeguard triggered, revising:** {'; '.join(step['issues'])}"
+        return f"**Safeguard triggered, revising:** {'; '.join(step['issues'])}"
     if kind == "fallback":
-        return f"🔁 **Fallback:** {step['message']}"
+        return f"**Fallback:** {step['message']}"
     if kind == "error":
-        return f"⚠️ {step['message']}"
-    return f"✍️ Final report written by `{step.get('model')}`"
+        return f"**Error:** {step['message']}"
+    return f"-> Final report written by `{step.get('model')}`"
 
 
-BRAND_COLOUR = "#7F3034"   # deep wine red used for the title and the Run button
+BRAND_COLOUR = "#7F3034"    # deep wine red used for the title and the Run button
+TAB_COLOUR = "#C53948"      # the colour Streamlit gives the selected tab heading
+
+
+# ---------- "running" animation: a bottle filling a wine glass ----------
+# Streamlit normally shows a little running man (top right) while the app is busy.
+# We hide it and show these five simple drawings in turn instead: empty glass, three
+# pouring steps, full glass, then back to empty. Each is a 24 x 24 SVG drawn in the
+# same flat grey style as Streamlit's own icon.
+
+def _wine_glass_frame(wine_level: float | None, pouring: bool) -> str:
+    """One frame of the animation. wine_level is the height of the wine surface
+    (smaller = fuller; None = empty glass)."""
+    wine = ('<clipPath id="bowl"><path d="M4.2 10.2H12.8C12.8 14 11 16.3 8.5 16.3S4.2 14 4.2 10.2Z"/></clipPath>'
+            f'<rect x="3" y="{wine_level}" width="11" height="8" clip-path="url(#bowl)"/>') if wine_level else ""
+    stream = (f'<path d="M10.3 8.3C9.3 9.3 8.9 10 8.9 {wine_level or 15.8}" fill="none" '
+              'stroke="#2F2D2B" stroke-width="0.9" stroke-linecap="round"/>') if pouring else ""
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#2F2D2B"><g opacity="0.6">'
+            # the bottle, tipped over the glass
+            '<g transform="translate(11.2 7.6) rotate(-120) translate(0 3.4)">'
+            '<rect x="-0.85" y="-3.4" width="1.7" height="3.6" rx="0.4"/>'
+            '<path d="M-0.85 0.1C-2.3 0.8-2.4 1.6-2.4 2.6V8.8Q-2.4 9.6-1.6 9.6H1.6Q2.4 9.6 2.4 8.8V2.6'
+            'C2.4 1.6 2.3 0.8 0.85 0.1Z"/></g>'
+            # the glass: bowl outline, stem and foot
+            '<path d="M3.5 9.5H13.5C13.5 14.4 11.4 17 8.5 17S3.5 14.4 3.5 9.5Z'
+            'M4.9 10.9C5.1 14.2 6.6 15.6 8.5 15.6S11.9 14.2 12.1 10.9Z" fill-rule="evenodd"/>'
+            '<rect x="7.9" y="16.6" width="1.2" height="4.2"/><rect x="5.5" y="20.3" width="6" height="1.4" rx="0.7"/>'
+            + wine + stream + '</g></svg>')
+
+
+def wine_pour_css(seconds: float = 3.0) -> str:
+    """CSS that replaces Streamlit's running-man icon with the wine-pouring animation."""
+    from urllib.parse import quote
+    frames = [_wine_glass_frame(None, False), _wine_glass_frame(15.2, True), _wine_glass_frame(13.4, True),
+              _wine_glass_frame(11.6, True), _wine_glass_frame(11.6, False)]
+    steps = " ".join(f'{i * 20}% {{background-image: url("data:image/svg+xml,{quote(f)}");}}'
+                     for i, f in enumerate(frames))
+    return ('[data-testid="stStatusWidgetRunningIcon"] svg {display: none;}'
+            '[data-testid="stStatusWidgetRunningIcon"] {width: 1.6rem; height: 1.6rem;'
+            ' background-size: contain; background-repeat: no-repeat;'
+            f' animation: wine-pour {seconds}s step-end infinite;}}'
+            f'@keyframes wine-pour {{{steps}}}')
 
 
 # ---------- live exchange rate ----------
@@ -1099,7 +1342,7 @@ BRAND_COLOUR = "#7F3034"   # deep wine red used for the title and the Run button
 FX_SOURCES = [
     # (name shown in the citation, URL). Both publish the European Central Bank reference rate.
     ("European Central Bank reference rate via Frankfurter",
-     "https://api.frankfurter.dev/v1/latest?base=EUR&symbols=ZAR"),
+     "https://api.frankfurter.dev/v1/latest?base=EUR&symbols=ZAR,GBP"),
     ("European Central Bank euro foreign exchange reference rates",
      "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"),
 ]
@@ -1107,7 +1350,7 @@ FX_SOURCES = [
 
 def fetch_zar_per_eur(timeout: float = 8.0) -> dict:
     """
-    Get today's ZAR per EUR rate. Tries Frankfurter (JSON) and then the ECB's own
+    Get today's ZAR per EUR rate (and GBP per EUR, for Northern Ireland). Tries Frankfurter (JSON) and then the ECB's own
     XML feed. Returns the rate, the date the rate applies to, the source and the
     time it was retrieved. If both fail, returns the default with ok=False so the
     interface can say the rate is an assumption.
@@ -1121,15 +1364,16 @@ def fetch_zar_per_eur(timeout: float = 8.0) -> dict:
             response.raise_for_status()
             if url.endswith(".xml"):
                 rate = float(re.search(r"currency=.ZAR.\s+rate=.([\d.]+)", response.text).group(1))
+                gbp = float(re.search(r"currency=.GBP.\s+rate=.([\d.]+)", response.text).group(1))
                 rate_date = re.search(r"time=.(\d{4}-\d{2}-\d{2})", response.text).group(1)
             else:
                 data = response.json()
-                rate, rate_date = float(data["rates"]["ZAR"]), data["date"]
-            return {"ok": True, "rate": round(rate, 4), "rate_date": rate_date,
+                rate, gbp, rate_date = float(data["rates"]["ZAR"]), float(data["rates"]["GBP"]), data["date"]
+            return {"ok": True, "rate": round(rate, 4), "gbp_rate": round(gbp, 4), "rate_date": rate_date,
                     "source": name, "url": url, "retrieved": retrieved}
         except Exception:
             continue
-    return {"ok": False, "rate": DEFAULT_ZAR_PER_EUR, "rate_date": None, "source": None,
+    return {"ok": False, "rate": DEFAULT_ZAR_PER_EUR, "gbp_rate": DEFAULT_GBP_PER_EUR, "rate_date": None, "source": None,
             "url": None, "retrieved": retrieved}
 
 
@@ -1203,6 +1447,78 @@ def report_to_pdf(markdown_text: str, title: str, footer: str) -> bytes:
     return bytes(pdf.output())
 
 
+# ---------- Northern Ireland comparison and batch mode (no Gemma needed) ----------
+
+def comparison_table(comparison: dict) -> list[dict]:
+    """Rows for the side-by-side Republic of Ireland vs Northern Ireland table."""
+    roi, ni = comparison["republic_of_ireland"], comparison["northern_ireland"]
+    rows = [("Rule-check verdict", roi["verdict"], ni["verdict"]),
+            ("Irish health warnings", roi["health_warnings"], ni["health_warnings"]),
+            ("Minimum unit pricing", roi["minimum_unit_pricing"], ni["minimum_unit_pricing"])]
+    if "duty_per_bottle_eur" in roi:
+        rows += [("How duty is charged", roi["duty_basis"], ni["duty_basis"]),
+                 ("Duty per bottle", f"EUR {roi['duty_per_bottle_eur']:.2f}", f"GBP {ni['duty_per_bottle_gbp']:.2f}"),
+                 ("Legal minimum shelf price", f"EUR {roi['minimum_legal_price_eur']:.2f}", "None")]
+    rows.append(("VAT", f"{roi['vat_rate']:.0%}", f"{ni['vat_rate']:.0%}"))
+    if "estimated_shelf_price_gbp" in ni:
+        rows.append(("Estimated shelf price", f"EUR {roi['estimated_shelf_price_eur']:.2f}",
+                     f"GBP {ni['estimated_shelf_price_gbp']:.2f} (about EUR {ni['estimated_shelf_price_eur_equivalent']:.2f})"))
+    return [{"": item, "Republic of Ireland": r, "Northern Ireland": n} for item, r, n in rows]
+
+
+BATCH_TEMPLATE_COLUMNS = ["wine_id", *LabelData.model_fields, "ex_cellar_zar", "target_shelf_price_eur"]
+
+
+def run_batch(rows: list[dict], assumptions: dict) -> list[dict]:
+    """
+    BATCH MODE: run the deterministic rule checks and price tools on many wines at
+    once (for example a whole price list). No Gemma calls are made, so it is instant,
+    free and fully repeatable; open a wine in "Assess a wine" for the full agent report.
+    """
+    out = []
+    for i, row in enumerate(rows, start=1):
+        def number(key):
+            try:
+                return float(row.get(key) or 0) or None
+            except ValueError:
+                return None
+        try:
+            label = csv_row_to_label(row)
+        except ValidationError as e:
+            out.append({"Wine": row.get("wine_id") or f"Row {i}", "Name": row.get("wine_name") or "",
+                        "Problem": f"Invalid data: {e.errors()[0]['loc'][0]} - {e.errors()[0]['msg']}"})
+            continue
+        roi, ni = check_label_compliance(label), check_label_compliance_ni(label)
+        result = {
+            "Wine": row.get("wine_id") or f"Row {i}",
+            "Name": " ".join(x for x in [label.get("producer"), label.get("wine_name")] if x) or "(unknown)",
+            "ROI verdict": roi["overall"],
+            "NI verdict": ni["overall"],
+            "Failed rules": "; ".join(f["rule"] for f in roi["findings"] if f["status"] == "FAIL") or "None",
+            "Unreadable": "; ".join(f["rule"] for f in roi["findings"] if f["status"] == "UNKNOWN") or "None",
+        }
+        zar, target = number("ex_cellar_zar"), number("target_shelf_price_eur")
+        if label["style"] and label["abv_percent"] is not None:
+            volume = label["volume_ml"] or 750
+            result["ROI min price (EUR)"] = calculate_minimum_unit_price(volume, label["abv_percent"])["minimum_price_eur"]
+            if zar:
+                roi_price = calculate_shelf_price(zar, label["style"], label["abv_percent"], volume,
+                                                  **_roi_assumptions(assumptions))
+                ni_price = calculate_ni_shelf_price(zar, label["abv_percent"], volume, **assumptions)
+                result["ROI shelf price (EUR)"] = roi_price["estimated_shelf_price_eur"]
+                result["Below ROI minimum?"] = "Yes" if roi_price["below_minimum_price"] else "No"
+                result["NI shelf price (GBP)"] = ni_price["estimated_shelf_price_gbp"]
+            if target:
+                max_price = calculate_max_ex_cellar_price(target, label["style"], label["abv_percent"], volume,
+                                                          **_roi_assumptions(assumptions))
+                result["Target (EUR)"] = target
+                result["Max cellar price (ZAR)"] = max_price["max_ex_cellar_zar"]
+        else:
+            result["Problem"] = "Style or alcohol % unknown, so prices were not calculated."
+        out.append(result)
+    return out
+
+
 def main() -> None:
     import pandas as pd
     import streamlit as st
@@ -1213,10 +1529,16 @@ def main() -> None:
         .stButton button[kind="primary"] {{background-color: {BRAND_COLOUR}; border-color: {BRAND_COLOUR};}}
         .stButton button[kind="primary"]:hover {{filter: brightness(1.15);}}
         h1.brand-title {{color: {BRAND_COLOUR}; padding-bottom: 0;}}
+        /* The ">>" button that opens the sidebar, and the "<<" that closes it, in the tab colour. */
+        [data-testid="stExpandSidebarButton"], [data-testid="stExpandSidebarButton"] *,
+        [data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"] * {{
+            color: {TAB_COLOUR} !important;}}
+        {wine_pour_css()}
         </style>""", unsafe_allow_html=True)
     st.markdown("<h1 class='brand-title'>SA Wine → Ireland Market-Entry Agent</h1>", unsafe_allow_html=True)
-    st.caption("Checks a South African wine label against EU and Irish rules, and works out the "
-               "Irish shelf price. Powered by Gemma. Every finding cites its source.")
+    st.caption("Checks a South African wine label against EU and Irish rules, and works out the shelf "
+               "price in the Republic of Ireland and Northern Ireland. Powered by Gemma. Every finding "
+               "cites its source.")
 
     @st.cache_resource(show_spinner="Loading knowledge base...")
     def get_agent():
@@ -1231,6 +1553,16 @@ def main() -> None:
 
     fx = get_exchange_rate()
 
+    # Every input on the "Assess a wine" tab has a key ending in this number. The Reset
+    # button bumps the number, so Streamlit treats them as new widgets with their
+    # starting values, and the previous result is cleared.
+    st.session_state.setdefault("form_id", 0)
+    form_id = st.session_state["form_id"]
+
+    def reset_inputs():
+        st.session_state["form_id"] += 1
+        st.session_state.pop("result", None)
+
     # ---------- sidebar: settings and assumptions ----------
     with st.sidebar:
         st.header("Settings")
@@ -1242,34 +1574,39 @@ def main() -> None:
                                            format="%.4f"),
         }
         # Citation for the exchange rate, shown directly under it.
+        assumptions["gbp_per_eur"] = st.number_input("Exchange rate (GBP per EUR, for Northern Ireland)",
+                                                     0.5, 1.5, fx.get("gbp_rate", DEFAULT_GBP_PER_EUR), 0.001,
+                                                     format="%.4f")
         if fx["ok"]:
-            st.caption(f"Source: [{fx['source']}]({fx['url']}), rate for {fx['rate_date']}. "
-                       f"Retrieved {fx['retrieved']}. You can edit the rate above.")
+            st.caption(f"Source: [{fx['source']}]({fx['url']}), rates for {fx['rate_date']}. "
+                       f"Retrieved {fx['retrieved']}. You can edit both rates above.")
         else:
-            st.caption(f"Live rate unavailable (retried at {fx['retrieved']}). Using the assumed "
-                       f"rate of R{DEFAULT_ZAR_PER_EUR:.2f} per euro; edit it above.")
+            st.caption(f"Live rates unavailable (retried at {fx['retrieved']}). Using the assumed "
+                       f"rates of R{DEFAULT_ZAR_PER_EUR:.2f} and GBP {DEFAULT_GBP_PER_EUR:.2f} per euro; "
+                       "edit them above.")
         assumptions.update({
             "freight_eur_per_750ml": st.number_input("Freight + insurance (EUR / 750 ml)", 0.0, 5.0,
                                                      DEFAULT_FREIGHT_EUR_PER_750ML, 0.05),
             "importer_margin": st.slider("Importer margin", 0.0, 1.0, DEFAULT_IMPORTER_MARGIN, 0.01),
             "retailer_margin": st.slider("Retailer margin", 0.0, 1.0, DEFAULT_RETAILER_MARGIN, 0.01),
-            "within_epa_quota": st.checkbox("Within SA-EU duty-free quota", value=True),
+            "within_epa_quota": st.checkbox("Within SA duty-free quota (EU and UK)", value=True),
         })
         st.divider()
         st.caption(f"Models: {', '.join(AGENT_MODELS)} (with automatic fallback)")
 
-    tab_assess, tab_kb = st.tabs(["Assess a wine", "Knowledge base"])
+    tab_assess, tab_batch, tab_kb = st.tabs(["Assess a wine", "Batch mode", "Knowledge base"])
 
     # ---------- tab 1: assess a wine ----------
     with tab_assess:
         left, right = st.columns([1, 1])
         with left:
             source = st.selectbox("Label input", ["Upload label photos", "Use a test wine"],
-                                  index=None, placeholder="Choose an input")
+                                  index=None, placeholder="Choose an input",
+                                  key=f"source_{form_id}")
             images, label_facts, defaults = [], None, {}
             if source == "Upload label photos":
                 files = st.file_uploader("Front and back label photos", type=["jpg", "jpeg", "png", "webp", "heic"],
-                                         accept_multiple_files=True)
+                                         accept_multiple_files=True, key=f"photos_{form_id}")
                 for f in files or []:
                     images.append((f.getvalue(), f.type or "image/jpeg"))
                 if files:
@@ -1277,19 +1614,26 @@ def main() -> None:
             elif source == "Use a test wine":
                 wines = load_test_wines()
                 wine_id = st.selectbox("Test wine", list(wines),
-                                       format_func=lambda w: f"{w}: {wines[w]['wine_name'] or '(unreadable photo)'}")
+                                       format_func=lambda w: f"{w}: {wines[w]['wine_name'] or '(unreadable photo)'}",
+                                       key=f"wine_{form_id}")
                 row = wines[wine_id]
                 st.info(row["scenario_note"])
                 label_facts = csv_row_to_label(row)
                 defaults = {"zar": float(row["ex_cellar_zar"] or 0), "target": float(row["target_shelf_price_eur"] or 0)}
         with right:
             ex_cellar = st.number_input("SA cellar price per bottle (ZAR, 0 = skip)", 0.0, 10000.0,
-                                        defaults.get("zar", 0.0), 1.0)
+                                        defaults.get("zar", 0.0), 1.0,
+                                        key=f"zar_{form_id}_{defaults.get('zar')}")
             target = st.number_input("Target Irish shelf price (EUR, 0 = skip)", 0.0, 1000.0,
-                                     defaults.get("target", 0.0), 0.5)
+                                     defaults.get("target", 0.0), 0.5,
+                                     key=f"target_{form_id}_{defaults.get('target')}")
             question = st.text_input("Anything else to ask? (optional)",
-                                     placeholder="e.g. Can the importer details go on a sticker?")
+                                     placeholder="e.g. Can the importer details go on a sticker?",
+                                     key=f"question_{form_id}")
+            compare_ni = st.checkbox("Also compare with Northern Ireland", value=True,
+                                     key=f"compare_ni_{form_id}")
             run = st.button("Run agent", type="primary", disabled=agent is None, width="stretch")
+            reset_slot = st.empty()     # the Reset button appears here once a report exists
 
         if run:
             if not images and not label_facts:
@@ -1299,12 +1643,17 @@ def main() -> None:
                     result = agent.run(images=images, label_facts=label_facts,
                                        ex_cellar_zar=ex_cellar or None, target_shelf_price_eur=target or None,
                                        assumptions=assumptions, user_question=question,
+                                       compare_ni=compare_ni,
                                        on_step=lambda s: st.markdown(describe_step(s)))
                     status.update(label=f"Done in {len(result['trace'])} steps", state="complete", expanded=False)
+                result["compare_ni"] = compare_ni
                 st.session_state["result"] = result
 
         result = st.session_state.get("result")
         if result:
+            # Clears every input and the report, ready for the next wine.
+            reset_slot.button("Reset for a new wine", on_click=reset_inputs, width="stretch",
+                              key="reset_top")
             state, v = result["state"], result["verification"]
             st.divider()
             compliance = state.get("compliance")
@@ -1326,10 +1675,14 @@ def main() -> None:
                     st.error("Issues found:\n\n- " + "\n- ".join(v["issues"]))
                 if compliance:
                     st.subheader("Rule checks")
-                    st.dataframe(pd.DataFrame([{"": STATUS_ICONS[f["status"]], "Rule": f["rule"],
-                                                "Detail": f["detail"], "Source": f["source_doc"]}
-                                               for f in compliance["findings"]]),
-                                 hide_index=True, width="stretch")
+                    checks = pd.DataFrame([{"": STATUS_ICONS[f["status"]], "Rule": f["rule"],
+                                            "Detail": f["detail"], "Source": f["source_doc"]}
+                                           for f in compliance["findings"]])
+                    # Colour each symbol: green tick, red cross, amber "!", grey "?".
+                    styled = checks.style.map(
+                        lambda icon: f"color: {STATUS_COLOURS.get(icon, 'inherit')}; font-weight: bold;",
+                        subset=[""])
+                    st.dataframe(styled, hide_index=True, width="stretch")
                 if state.get("price"):
                     st.subheader("Price build-up (per bottle)")
                     breakdown = state["price"]["breakdown_eur"]
@@ -1338,13 +1691,28 @@ def main() -> None:
                     st.metric("Estimated shelf price", f"EUR {state['price']['estimated_shelf_price_eur']}",
                               f"legal minimum EUR {state['price']['minimum_legal_price_eur']}", delta_color="off")
 
+            # Side-by-side market comparison, worked out directly from the tools
+            # (the same figures the agent was given), so it is always exact.
+            if result.get("compare_ni") and state.get("label"):
+                st.subheader("Northern Ireland vs Republic of Ireland")
+                comparison = state.get("comparison") or compare_markets(
+                    state["label"], state.get("ex_cellar_zar"), state["assumptions"])
+                st.dataframe(pd.DataFrame(comparison_table(comparison)), hide_index=True, width="stretch")
+                if "price_gap_eur" in comparison:
+                    st.caption(f"{comparison['cheaper_market']} is cheaper by about EUR "
+                               f"{abs(comparison['price_gap_eur']):.2f} per bottle, at the exchange rates in the sidebar. "
+                               "Label rules are the same in both, because EU wine law still applies in "
+                               "Northern Ireland, except for the Irish health warnings.")
+                else:
+                    st.caption(comparison.get("pricing", "Enter a cellar price to compare shelf prices."))
+
             with st.expander("Full agent trace (every step and tool result)"):
                 st.json(result["trace"], expanded=False)
 
             # Human-in-the-loop approval before the report can be used.
             st.subheader("Human review")
-            reviewer = st.text_input("Reviewer name")
-            approved = st.checkbox("I have reviewed this report and approve it.")
+            reviewer = st.text_input("Reviewer name", key=f"reviewer_{form_id}")
+            approved = st.checkbox("I have reviewed this report and approve it.", key=f"approved_{form_id}")
             ready = bool(approved and reviewer)
             footer = (f"Approved by {reviewer} on {date.today():%d %B %Y}. Prepared with the SA Wine to "
                       "Ireland Market-Entry Agent (Gemma); prices rest on the stated assumptions.")
@@ -1364,7 +1732,37 @@ def main() -> None:
             if not ready:
                 st.caption("Enter a reviewer name and tick the approval box to enable the downloads.")
 
-    # ---------- tab 2: browse and search the knowledge base ----------
+    # ---------- tab 2: batch mode ----------
+    with tab_batch:
+        st.write("Upload a CSV with one wine per row to check many wines at once. Batch mode runs the "
+                 "rule checks and price calculations only, without Gemma, so it is instant and uses no "
+                 "API quota. Open a single wine in \"Assess a wine\" for the full agent report.")
+        template = PROJECT_DIR / "data" / "test_wines.csv"
+        if template.exists():
+            st.download_button("Download an example CSV (the six test wines)", template.read_bytes(),
+                               file_name="wine_batch_template.csv", mime="text/csv")
+        upload = st.file_uploader("Wine list (CSV)", type=["csv"], key="batch_csv")
+        if upload is not None:
+            import io
+            rows = list(csv.DictReader(io.StringIO(upload.getvalue().decode("utf-8-sig"))))
+            missing = [c for c in ("abv_percent", "style") if rows and c not in rows[0]]
+            if not rows:
+                st.warning("The file has no wine rows.")
+            elif missing:
+                st.error(f"The CSV is missing these columns: {', '.join(missing)}. "
+                         "Use the example CSV as a template.")
+            else:
+                table = pd.DataFrame(run_batch(rows, assumptions))
+                verdicts = table["ROI verdict"].value_counts() if "ROI verdict" in table else {}
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Ready for Ireland", int(verdicts.get("READY", 0)))
+                c2.metric("Not ready", int(verdicts.get("NOT READY", 0)))
+                c3.metric("Need a human check", int(verdicts.get("NEEDS HUMAN CHECK", 0)))
+                st.dataframe(table, hide_index=True, width="stretch")
+                st.download_button("Download results (CSV)", table.to_csv(index=False).encode("utf-8"),
+                                   file_name="wine_batch_results.csv", mime="text/csv")
+
+    # ---------- tab 3: browse and search the knowledge base ----------
     with tab_kb:
         st.write("These are the documents the agent retrieves rules from (RAG).")
         query = st.text_input("Search the rules", placeholder="e.g. How much tax is charged on bubbly wine?")

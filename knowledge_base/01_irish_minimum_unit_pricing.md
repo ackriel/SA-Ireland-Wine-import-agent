@@ -2,7 +2,7 @@
 title: Ireland - Minimum Unit Pricing (MUP) for alcohol
 jurisdiction: Republic of Ireland
 source: Public Health (Alcohol) Act 2018, section 11 (in force 4 January 2022) - https://www.irishstatutebook.ie/eli/2018/act/24/enacted/en/html
-last_verified: 2026-12-06
+last_verified: 2026-12-09
 ---
 
 # Minimum Unit Pricing (MUP) in Ireland
@@ -14,7 +14,8 @@ and off-licences. MUP sets a legal price FLOOR; it is not a tax.
 
 ## How to calculate the minimum price
 Grams of alcohol = volume (ml) x (ABV % / 100) x 0.789
-(0.789 g/ml is the density of ethanol used in the Act.)
+(The Act, section 11(9), writes this as A x B x .789 = C, where A is the volume in ml,
+B the alcoholic strength and C the grams of alcohol. 0.789 g/ml is the density of ethanol.)
 
 Minimum price (EUR) = grams of alcohol x 0.10
 
@@ -30,5 +31,13 @@ may make the product uncompetitive against other wines at the same floor price.
 Higher-ABV wines have a higher minimum price.
 
 ## Notes
-- MUP applies to the final retail price including VAT.
-- Promotions (e.g. multi-buy discounts) cannot take the effective price below the floor.
+- The floor is compared with the price the consumer pays, which in Ireland always includes VAT.
+- Combined sales: if several alcohol products are sold together for one price, their grams
+  of alcohol are added together (s.11(8)). If alcohol is bundled with a non-alcohol product,
+  the whole price counts as the price of the alcohol (s.11(7)). So multi-buy deals cannot
+  take the effective price below the floor.
+- Wholesale sales (for example winery to importer) are not covered; "sell" excludes
+  wholesale (s.11(12)). MUP bites at the retail shelf.
+- The Minister can raise the EUR 0.10 rate by order. In February 2026 the Government said
+  it had no plans to do so.
+- MUP applies only in the Republic of Ireland. Northern Ireland has no minimum unit price.

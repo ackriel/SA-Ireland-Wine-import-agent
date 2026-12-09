@@ -2,7 +2,7 @@
 title: Ireland - Mandatory alcohol health warning labels (deferred to 2028)
 jurisdiction: Republic of Ireland
 source: Public Health (Alcohol) Act 2018 s.12; S.I. No. 249/2023 Public Health (Alcohol) (Labelling) Regulations 2023 - https://www.irishstatutebook.ie/eli/2023/si/249/made/en/ ; deferral by S.I. 422/2025 and S.I. 423/2025 - https://www.arthurcox.com/knowledge/alcohol-labelling-in-ireland-timeline-for-compliance-deferred/
-last_verified: 2026-12-06
+last_verified: 2026-12-09
 ---
 
 # Ireland's alcohol health warning labels
@@ -14,12 +14,16 @@ They are NOT yet mandatory, but products sold in Ireland from that date must com
 Exporters planning multi-year supply to Ireland should design labels with this in mind.
 
 ## What the label will have to show
-- A warning about the risk of drinking alcohol when pregnant.
-- A warning that there is a direct link between alcohol and fatal cancers.
-- A warning that drinking alcohol causes liver disease.
-- The quantity of alcohol in grams.
-- The energy value in kilojoules (kJ) and kilocalories (kcal).
-- A reference to the HSE public health website on alcohol (askaboutalcohol.ie).
+Section 12(1) of the Act lists six items, set out in detail by S.I. 249/2023:
+- A warning about the danger of alcohol consumption: "Drinking alcohol causes liver disease"
+  (bold capitals, red on white, at least 45 mm x 10 mm).
+- A warning about drinking when pregnant, shown as a pictogram (at least 15 mm x 15 mm).
+- "There is a direct link between alcohol and fatal cancers" (at least 45 mm x 15 mm).
+- The quantity of alcohol in grams in the container.
+- The energy value of the container in kilojoules (kJ) and kilocalories (kcal).
+- "Visit www.askaboutalcohol.ie" (the HSE website).
+The warnings sit together in a bordered block of at least 60 mm x 30 mm. They can be
+printed on the label or on a sticker that does not come off easily.
 
 ## Who is responsible
 The obligation falls on those selling alcohol products in Ireland. In practice importers and

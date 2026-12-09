@@ -2,10 +2,13 @@
 title: Ireland - Alcohol Products Tax (excise duty) on wine
 jurisdiction: Republic of Ireland
 source: Revenue Commissioners, Excise Duty rates - Alcohol Products Tax - https://www.revenue.ie/en/companies-and-charities/excise-and-licences/excise-duty-rates/alcohol-products-tax.aspx
-last_verified: 2026-12-06
+last_verified: 2026-12-09
 ---
 
 # Excise duty (Alcohol Products Tax) on wine in Ireland
+
+These rates were confirmed on the Revenue page (last updated 2 November 2026, after
+Budget 2027, which did not change them).
 
 Excise duty is charged per hectolitre (100 litres) of product, NOT per litre of alcohol,
 for wine. The band depends on whether the wine is still or sparkling, and on its ABV.

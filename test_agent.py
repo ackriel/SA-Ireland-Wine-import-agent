@@ -5,6 +5,7 @@ Usage (virtual environment active):
     python test_agent.py W2                       (a test wine from data/test_wines.csv)
     python test_agent.py sample_labels/photo.jpg  (a real label photo)
     python test_agent.py sample_labels/photo.jpg 95 14.99   (+ cellar price R95, target EUR 14.99)
+    python test_agent.py W2 --ni                  (also compare with Northern Ireland)
 """
 import csv
 import sys
@@ -42,6 +43,8 @@ if __name__ == "__main__":
     if client is None:
         sys.exit("No API key found in .env")
     agent = WineComplianceAgent(client)
+    compare_ni = "--ni" in sys.argv
+    sys.argv = [a for a in sys.argv if a != "--ni"]
     target = sys.argv[1]
     kwargs = {}
 
@@ -63,7 +66,7 @@ if __name__ == "__main__":
             kwargs["target_shelf_price_eur"] = float(row["target_shelf_price_eur"])
         print(f"Scenario: {row['scenario_note']}")
 
-    result = agent.run(on_step=show_step, **kwargs)
+    result = agent.run(on_step=show_step, compare_ni=compare_ni, **kwargs)
     print("\n" + "=" * 80 + "\n" + result["report"] + "\n" + "=" * 80)
     v = result["verification"]
     if v:

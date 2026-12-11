@@ -32,6 +32,13 @@ enter prices, and click **Run agent**. Tick **Also compare with Northern Ireland
 side-by-side comparison. The **Batch mode** tab takes a CSV in the same format as
 `data/test_wines.csv` and returns one summary table (rule checks and prices, no Gemma calls).
 
+**Wine database.** After you approve a report, click **Save to wine database**. The wine
+is added to `data/wine_database.csv` (or updated, if the same producer, wine and vintage
+is already there) with an id such as DB001, the verdicts, prices, reviewer and date.
+In **Batch mode**, choose **Use my wine database** to pick saved wines for one overall
+summary, or download the whole database as a CSV. The database file is git-ignored
+because it holds commercial data; `data/wine_database_example.csv` shows its columns.
+
 Command-line tests:
 ```bash
 python test_rag.py        # RAG search only
@@ -47,5 +54,6 @@ python test_agent.py W2 --ni   # full agent, including the Northern Ireland comp
 | `wine_agent.py` | The full agent + Streamlit interface (the submitted file) |
 | `test_setup.py`, `test_rag.py`, `test_tools.py`, `test_agent.py` | Step-by-step tests |
 | `data/test_wines.csv` | Six fictional test wines covering edge cases |
+| `data/wine_database_example.csv` | Empty wine database showing the columns (the real one is created on first save) |
 | `knowledge_base/` | Regulation summaries used for RAG |
 | `sample_labels/` | Photos of wine labels for testing |

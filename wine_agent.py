@@ -46,6 +46,13 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import numpy as np
+try:                               # optional: lets the uploader read iPhone HEIC photos
+    from pillow_heif import register_heif_opener
+    from PIL import Image
+    register_heif_opener()
+    HEIC_SUPPORTED = True
+except ImportError:
+    HEIC_SUPPORTED = False
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
@@ -393,7 +400,29 @@ STRICT RULES:
 - A boolean is true only if you can see it, false only if the label is clearly
   readable and the item is absent, otherwise null.
 - Convert volumes to ml (75 cl -> 750). Report ABV as a number (13.5% vol -> 13.5).
+- category_term: copy the words on the label that state what kind of wine product
+  this is, e.g. "Wine", "Wine of South Africa", "Wine of Origin Western Cape",
+  "Méthode Cap Classique", "Quality sparkling wine". Any phrase that contains the
+  word "Wine" describing the product counts. Look at the back label too.
 """
+
+# Phrases that state the EU category "wine" on South African labels (doc 05).
+# Checked in code so the result does not depend on how the model reads the photo.
+CATEGORY_WORD_PATTERN = re.compile(r"\bwine\b|\bcap classique\b|\bsparkling\b", re.IGNORECASE)
+
+
+def find_category_statement(label: "LabelData") -> str | None:
+    """
+    Return the label text that states the wine category, or None if there is none.
+    Uses the model's category_term first. If that is empty, falls back to the
+    origin statement: on SA labels "Wine of South Africa" / "Wine of Origin ..."
+    already contains the category word "Wine", so the category is stated.
+    """
+    for text in (label.category_term, label.origin_statement):
+        if text and CATEGORY_WORD_PATTERN.search(text):
+            return text.strip()
+    return label.category_term or None
+
 
 
 def read_wine_label(client: genai.Client, images: list[tuple[bytes, str]]) -> dict:
@@ -407,7 +436,9 @@ def read_wine_label(client: genai.Client, images: list[tuple[bytes, str]]) -> di
     last_problem = ""
     for _ in range(2):
         prompt = LABEL_READING_PROMPT + (f"\nYour previous answer was invalid: {last_problem}" if last_problem else "")
-        response, model_used = call_gemma(client, [*image_parts, prompt])
+        # temperature 0 = the same photo gives the same reading every run
+        response, model_used = call_gemma(client, [*image_parts, prompt],
+                                          config=types.GenerateContentConfig(temperature=0))
         raw = response.text or ""
         match = re.search(r"\{.*\}", raw, flags=re.DOTALL)   # tolerate ```json fences
         try:
@@ -555,8 +586,10 @@ def check_label_compliance(label: dict, check_date: date | None = None) -> dict:
             findings.append(_finding(rule, "FAIL", fail_msg, doc))
 
     doc05 = "05_eu_wine_label_mandatory_particulars"
-    presence("Category of wine stated", L.category_term and True, doc05,
-             "No category term such as 'Wine' found.")
+    category = find_category_statement(L)
+    presence("Category of wine stated", category and True, doc05,
+             "No category term such as 'Wine' found.",
+             f"Stated as '{category}'." if category else "Present on label.")
     presence("Alcoholic strength (% vol)", L.abv_percent is not None or None, doc05,
              "Alcoholic strength not shown.", f"{L.abv_percent}% vol shown.")
     presence("Nominal volume", L.volume_ml is not None or None, doc05,
@@ -998,7 +1031,7 @@ class WineComplianceAgent:
             "images": images or [],
             "label": LabelData.model_validate(label_facts).model_dump() if label_facts else None,
             "assumptions": assumptions or {}, "retrieved_docs": set(),
-            "ex_cellar_zar": ex_cellar_zar,
+            "ex_cellar_zar": ex_cellar_zar, "target_shelf_price_eur": target_shelf_price_eur,
         }
         if not images and not label_facts:
             return {"report": "Please upload a label photo or enter the label details.", "trace": [],
@@ -1258,6 +1291,14 @@ def csv_row_to_label(row: dict) -> dict:
     return LabelData.model_validate(label).model_dump()
 
 
+def heic_to_jpeg(data: bytes) -> bytes:
+    """Convert an iPhone HEIC photo to JPEG so the browser and Gemma can read it."""
+    import io
+    buffer = io.BytesIO()
+    Image.open(io.BytesIO(data)).convert("RGB").save(buffer, format="JPEG", quality=90)
+    return buffer.getvalue()
+
+
 def describe_step(step: dict) -> str:
     """One readable line per agent step, for the live progress panel.
     Gemma's actions are in bold; results that come back are marked with "->"."""
@@ -1469,6 +1510,81 @@ def comparison_table(comparison: dict) -> list[dict]:
 BATCH_TEMPLATE_COLUMNS = ["wine_id", *LabelData.model_fields, "ex_cellar_zar", "target_shelf_price_eur"]
 
 
+# ---------- the importer's wine database (a CSV that grows with every approved wine) ----------
+# Each wine is saved only AFTER a person has approved its report, so the database holds
+# human-checked label facts. It uses the same columns as data/test_wines.csv, so batch
+# mode can read it directly. It is git-ignored: it holds commercial pricing data.
+WINE_DATABASE_FILE = PROJECT_DIR / "data" / "wine_database.csv"
+DATABASE_COLUMNS = BATCH_TEMPLATE_COLUMNS + [
+    "roi_verdict", "ni_verdict", "roi_shelf_price_eur", "ni_shelf_price_gbp",
+    "reviewer", "approved_on", "input_source"]
+
+
+def load_wine_database(path: Path | None = None) -> list[dict]:
+    """Read every saved wine (an empty list if nothing has been saved yet)."""
+    path = path or WINE_DATABASE_FILE
+    if not path.exists():
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def _wine_key(row: dict) -> tuple:
+    """Two rows are the same wine if producer, name and vintage match (ignoring case)."""
+    return tuple(str(row.get(k) or "").strip().lower() for k in ("producer", "wine_name", "vintage"))
+
+
+def save_to_wine_database(label: dict, reviewer: str, ex_cellar_zar: float | None = None,
+                          target_shelf_price_eur: float | None = None, compliance: dict | None = None,
+                          comparison: dict | None = None, input_source: str = "",
+                          path: Path | None = None) -> dict:
+    """
+    Add an approved wine to the database, or update it if the same wine is already
+    there (no duplicates). Returns {"ok", "wine_id", "action"} or {"ok": False, "error"}.
+    """
+    if not (label.get("producer") or label.get("wine_name")):
+        return {"ok": False, "error": "The producer and wine name are unknown, so the wine cannot be "
+                                      "identified in the database. Check the label first."}
+    def cell(value):
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return value
+    roi = (comparison or {}).get("republic_of_ireland", {})
+    ni = (comparison or {}).get("northern_ireland", {})
+    new_row = {k: cell(label.get(k)) for k in LabelData.model_fields}
+    new_row.update({
+        "ex_cellar_zar": cell(ex_cellar_zar), "target_shelf_price_eur": cell(target_shelf_price_eur),
+        "roi_verdict": (compliance or {}).get("overall", roi.get("verdict", "")),
+        "ni_verdict": ni.get("verdict", ""),
+        "roi_shelf_price_eur": cell(roi.get("estimated_shelf_price_eur")),
+        "ni_shelf_price_gbp": cell(ni.get("estimated_shelf_price_gbp")),
+        "reviewer": reviewer, "approved_on": date.today().isoformat(), "input_source": input_source,
+    })
+    path = path or WINE_DATABASE_FILE
+    rows = load_wine_database(path)
+    match = next((r for r in rows if _wine_key(r) == _wine_key(new_row)), None)
+    if match:
+        new_row["wine_id"] = match["wine_id"]
+        rows = [new_row if r is match else r for r in rows]
+        action = "updated"
+    else:
+        numbers = [int(r["wine_id"][2:]) for r in rows if str(r.get("wine_id", "")).startswith("DB")
+                   and r["wine_id"][2:].isdigit()]
+        new_row["wine_id"] = f"DB{max(numbers, default=0) + 1:03d}"
+        rows.append(new_row)
+        action = "added"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")                     # write a copy first, then swap it in,
+    with open(temp, "w", newline="", encoding="utf-8") as f:   # so a crash cannot corrupt the file
+        writer = csv.DictWriter(f, fieldnames=DATABASE_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    temp.replace(path)
+    return {"ok": True, "wine_id": new_row["wine_id"], "action": action}
+
+
 def run_batch(rows: list[dict], assumptions: dict) -> list[dict]:
     """
     BATCH MODE: run the deterministic rule checks and price tools on many wines at
@@ -1608,9 +1724,16 @@ def main() -> None:
                 files = st.file_uploader("Front and back label photos", type=["jpg", "jpeg", "png", "webp", "heic"],
                                          accept_multiple_files=True, key=f"photos_{form_id}")
                 for f in files or []:
-                    images.append((f.getvalue(), f.type or "image/jpeg"))
-                if files:
-                    st.image([f.getvalue() for f in files], width=180)
+                    data, mime = f.getvalue(), f.type or "image/jpeg"
+                    if f.name.lower().endswith((".heic", ".heif")):
+                        if not HEIC_SUPPORTED:
+                            st.error(f"{f.name}: HEIC photos need 'pip install pillow-heif'. "
+                                     "Or export the photo as JPEG.")
+                            continue
+                        data, mime = heic_to_jpeg(data), "image/jpeg"
+                    images.append((data, mime))
+                if images:
+                    st.image([data for data, _ in images], width=180)
             elif source == "Use a test wine":
                 wines = load_test_wines()
                 wine_id = st.selectbox("Test wine", list(wines),
@@ -1730,37 +1853,79 @@ def main() -> None:
                                    report_to_pdf(result["report"], title, footer) if ready else b"",
                                    file_name="wine_report.pdf", disabled=not ready, mime="application/pdf")
             if not ready:
-                st.caption("Enter a reviewer name and tick the approval box to enable the downloads.")
+                st.caption("Enter a reviewer name and tick the approval box to enable the downloads "
+                           "and saving to the wine database.")
+            # Save the approved wine to the importer's database (used by Batch mode).
+            if st.button("Save to wine database", disabled=not ready or not state.get("label"),
+                         key=f"save_{form_id}"):
+                comparison = state.get("comparison") or compare_markets(
+                    state["label"], state.get("ex_cellar_zar"), state["assumptions"])
+                saved = save_to_wine_database(
+                    state["label"], reviewer, state.get("ex_cellar_zar"), state.get("target_shelf_price_eur"),
+                    state.get("compliance"), comparison,
+                    input_source="label photos" if state.get("images") else "entered label facts")
+                if saved["ok"]:
+                    st.success(f"Wine {saved['action']} in the database as {saved['wine_id']}. "
+                               "Find it in the Batch mode tab.")
+                else:
+                    st.error(saved["error"])
 
     # ---------- tab 2: batch mode ----------
     with tab_batch:
-        st.write("Upload a CSV with one wine per row to check many wines at once. Batch mode runs the "
-                 "rule checks and price calculations only, without Gemma, so it is instant and uses no "
-                 "API quota. Open a single wine in \"Assess a wine\" for the full agent report.")
-        template = PROJECT_DIR / "data" / "test_wines.csv"
-        if template.exists():
-            st.download_button("Download an example CSV (the six test wines)", template.read_bytes(),
-                               file_name="wine_batch_template.csv", mime="text/csv")
-        upload = st.file_uploader("Wine list (CSV)", type=["csv"], key="batch_csv")
-        if upload is not None:
-            import io
-            rows = list(csv.DictReader(io.StringIO(upload.getvalue().decode("utf-8-sig"))))
-            missing = [c for c in ("abv_percent", "style") if rows and c not in rows[0]]
-            if not rows:
-                st.warning("The file has no wine rows.")
-            elif missing:
-                st.error(f"The CSV is missing these columns: {', '.join(missing)}. "
-                         "Use the example CSV as a template.")
+        st.write("Check many wines at once, either from a CSV file or from your wine database (wines "
+                 "saved after approval). Batch mode runs the rule checks and price calculations only, "
+                 "without Gemma, so it is instant and uses no API quota. Open a single wine in "
+                 "\"Assess a wine\" for the full agent report.")
+
+        def show_batch_summary(rows: list[dict], file_name: str) -> None:
+            """Summary counts, one row per wine, and a CSV download."""
+            table = pd.DataFrame(run_batch(rows, assumptions))
+            verdicts = table["ROI verdict"].value_counts() if "ROI verdict" in table else {}
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Ready for Ireland", int(verdicts.get("READY", 0)))
+            c2.metric("Not ready", int(verdicts.get("NOT READY", 0)))
+            c3.metric("Need a human check", int(verdicts.get("NEEDS HUMAN CHECK", 0)))
+            st.dataframe(table, hide_index=True, width="stretch")
+            st.download_button("Download summary (CSV)", table.to_csv(index=False).encode("utf-8"),
+                               file_name=file_name, mime="text/csv")
+
+        batch_source = st.radio("Wine list", ["Use my wine database", "Upload a CSV"], horizontal=True,
+                                key="batch_source")
+        if batch_source == "Use my wine database":
+            database = load_wine_database()
+            if not database:
+                st.info("Your wine database is empty. Run the agent on a wine, approve the report under "
+                        "Human review, and click \"Save to wine database\".")
             else:
-                table = pd.DataFrame(run_batch(rows, assumptions))
-                verdicts = table["ROI verdict"].value_counts() if "ROI verdict" in table else {}
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Ready for Ireland", int(verdicts.get("READY", 0)))
-                c2.metric("Not ready", int(verdicts.get("NOT READY", 0)))
-                c3.metric("Need a human check", int(verdicts.get("NEEDS HUMAN CHECK", 0)))
-                st.dataframe(table, hide_index=True, width="stretch")
-                st.download_button("Download results (CSV)", table.to_csv(index=False).encode("utf-8"),
-                                   file_name="wine_batch_results.csv", mime="text/csv")
+                names = {r["wine_id"]: f"{r['wine_id']}: {r.get('producer') or ''} {r.get('wine_name') or ''} "
+                                       f"{r.get('vintage') or ''} (approved {r.get('approved_on')})".replace("  ", " ")
+                         for r in database}
+                chosen = st.multiselect(f"Wines to include ({len(database)} in the database)", list(names),
+                                        default=list(names), format_func=names.get, key="batch_db_wines")
+                st.download_button("Download the whole database (CSV)", WINE_DATABASE_FILE.read_bytes(),
+                                   file_name="wine_database.csv", mime="text/csv")
+                if chosen:
+                    show_batch_summary([r for r in database if r["wine_id"] in chosen],
+                                       "wine_database_summary.csv")
+                else:
+                    st.caption("Select at least one wine to see the summary.")
+        else:
+            template = PROJECT_DIR / "data" / "test_wines.csv"
+            if template.exists():
+                st.download_button("Download an example CSV (the six test wines)", template.read_bytes(),
+                                   file_name="wine_batch_template.csv", mime="text/csv")
+            upload = st.file_uploader("Wine list (CSV)", type=["csv"], key="batch_csv")
+            if upload is not None:
+                import io
+                rows = list(csv.DictReader(io.StringIO(upload.getvalue().decode("utf-8-sig"))))
+                missing = [c for c in ("abv_percent", "style") if rows and c not in rows[0]]
+                if not rows:
+                    st.warning("The file has no wine rows.")
+                elif missing:
+                    st.error(f"The CSV is missing these columns: {', '.join(missing)}. "
+                             "Use the example CSV as a template.")
+                else:
+                    show_batch_summary(rows, "wine_batch_results.csv")
 
     # ---------- tab 3: browse and search the knowledge base ----------
     with tab_kb:

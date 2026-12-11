@@ -10,3 +10,7 @@ venv/
 
 # RAG embedding cache (rebuilt automatically)
 .rag_index.json
+
+# Your wine database holds commercial pricing data - keep it off GitHub
+data/wine_database.csv
+data/*.tmp

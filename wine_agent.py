@@ -29,6 +29,17 @@ File layout (sections are added step by step):
   Section 5  Agent tools: label reading, compliance checks, tax and pricing
   Section 6  Agent loop and safeguards
   Section 7  Streamlit user interface
+
+  How to test the agent:
+1. Clone the repo and open the folder in VS Code: https://github.com/ackriel/SA-Ireland-Wine-import-agent.git
+2. Create a virtual environment and install dependencies:
+      python -m venv .venv
+      # Windows:  .venv\Scripts\activate      Mac/Linux:  source .venv/bin/activate
+      pip install -r requirements.txt
+3. Get a free API key at https://aistudio.google.com/apikey
+4. Copy .env.example to .env and paste your key in. (.env is git-ignored.)
+5. Test the connection:
+python test_setup.py sample_labels/<your-photo>.jpg
 ===============================================================================
 """
 
